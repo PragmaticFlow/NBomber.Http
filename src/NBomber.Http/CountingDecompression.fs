@@ -90,6 +90,33 @@ type CountingReadStream(inner: Stream, add: int -> unit) =
                 return n
             })
 
+/// A read-only pass-through stream that counts the bytes read, in <see cref="BytesRead"/>. It is used by one reader
+/// at a time (the typed send streams the response body through it), so the counter is a plain field.
+type ByteCountingReadStream(inner: Stream) =
+    inherit ReadOnlyStream(inner)
+
+    let mutable bytesRead = 0L
+
+    member this.BytesRead = bytesRead
+
+    override this.ReadCore(buffer: Span<byte>) =
+        let n = inner.Read buffer
+        bytesRead <- bytesRead + int64 n
+        n
+
+    override this.ReadCoreAsync(buffer: Memory<byte>, ct) =
+        let read = inner.ReadAsync(buffer, ct)
+        if read.IsCompletedSuccessfully then
+            let n = read.Result
+            bytesRead <- bytesRead + int64 n
+            ValueTask<int>(n)
+        else
+            ValueTask<int>(task {
+                let! n = read
+                bytesRead <- bytesRead + int64 n
+                return n
+            })
+
 /// A decompressed response body that counts the compressed bytes it reads. Its headers are made like .NET makes the
 /// headers of a decompressed body: Content-Length is removed, and the decoded (last) encoding is removed from Content-Encoding.
 /// The original content is kept (see <see cref="Original"/>), so the size calculation can count the head and the body

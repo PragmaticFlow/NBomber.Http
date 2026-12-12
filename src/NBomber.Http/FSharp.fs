@@ -62,7 +62,8 @@ type Http =
     /// The reported size still counts the bytes received over the network: the compressed body, and the original
     /// <c>Content-Length</c> and <c>Content-Encoding</c> headers, which are removed from the decompressed response.
     /// One exception: a body without <c>Content-Length</c> (for example, chunked) that is read with
-    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> is not counted, because it isn't received when the step ends.
+    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> is not counted by <c>send</c>, because it isn't received when the step ends.
+    /// The typed send (<c>sendTyped</c>, <c>SendRequest&lt;T&gt;</c>) reads the body in the step, so it always counts it.
     /// This applies only to this client: an <see cref="HttpClient"/> created with .NET <c>AutomaticDecompression</c>
     /// reports the decompressed body size.
     /// </param>
@@ -256,6 +257,9 @@ type Http =
     /// using clientArgs.JsonSerializerOptions or, if it isn't set, <see cref="GlobalJsonSerializerOptions"/>.
     /// A 2xx response whose body isn't valid JSON for 'T is returned as failed, with the deserialization error in Message.
     /// 204 No Content or an empty body is OK with the default Data. Non-2xx responses fail, and their body isn't deserialized.
+    /// On .NET 8 and later, the body of a 2xx response is streamed into the deserializer: it is not copied into one buffer first.
+    /// It is still read in the step and counted, but Response.Content of a 2xx response can't be read again.
+    /// The other responses (non-2xx, 204, an empty body, a charset other than UTF-8, or a request with a logger) are buffered.
     /// <see href="https://nbomber.com/docs/protocols/http/http-client#json-support">Documentation link</see>
     /// </summary>
     static member sendTypedWithArgs<'T> (client: HttpClient) (clientArgs: HttpClientArgs) (request: HttpRequestMessage) = backgroundTask {
@@ -266,45 +270,67 @@ type Http =
         // so it has to be counted while it's written
         let originalContent = HttpImpl.tryTrackRequestBody request
 
-        let! response = client.SendAsync(request, clientArgs.HttpCompletion, clientArgs.CancellationToken)
-
-        if clientArgs.Logger.IsSome then
-            do! HttpImpl.tryLogResponse(clientArgs, response)
+        // the send completes after the headers: a successful body is streamed into the deserializer below,
+        // other bodies are buffered if the caller asked for ResponseContentRead (see HttpImpl.readTypedBody)
+        let completion = if HttpImpl.streamTypedBody then HttpCompletionOption.ResponseHeadersRead else clientArgs.HttpCompletion
+        let! response = client.SendAsync(request, completion, clientArgs.CancellationToken)
 
         let reqSize = HttpImpl.calcRequestSize request
-
-        // a decompressed body has no Content-Length, so its length can only come from the buffered content
-        let buffered = clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead
-        let! respBodySize = HttpImpl.tryGetResponseBodyLength response buffered
-        let respSize = HttpImpl.calcResponseSizeWithBody (ValueOption.defaultValue 0L respBodySize) response
-
-        let dataSize = reqSize + respSize
-
         HttpImpl.restoreRequestBody request originalContent
 
         let statusCode = response.StatusCode.ToString()
         let noData = { Data = Unchecked.defaultof<'T>; Response = response }
+        let jsonOptions = clientArgs.JsonSerializerOptions |> Option.defaultValue Http.GlobalJsonSerializerOptions
 
-        // reuses the already resolved length; for a decompressed body, checks the decompressed length instead
-        let! emptyBody = HttpImpl.isResponseBodyEmpty response buffered respBodySize
+        // the logger reads the body as a string, so a traced response takes the buffered path
+        if clientArgs.Logger.IsNone && HttpImpl.canStreamTypedBody response then
+            let! struct (value, jsonError, bytesRead, bodySize) =
+                HttpImpl.readTypedBody<'T> client response jsonOptions clientArgs.CancellationToken
 
-        if not response.IsSuccessStatusCode then
-            return Response.fail(statusCode = statusCode, sizeBytes = dataSize, payload = noData)
+            let dataSize = reqSize + HttpImpl.calcResponseSizeWithBody bodySize response
 
-        // 204 No Content or an empty 2xx body: nothing to deserialize, and it's not an error
-        elif response.StatusCode = HttpStatusCode.NoContent || emptyBody then
-            return Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = noData)
-
-        else
-            let jsonOptions = clientArgs.JsonSerializerOptions |> Option.defaultValue Http.GlobalJsonSerializerOptions
-            try
-                let! value = response.Content.ReadFromJsonAsync<'T>(jsonOptions, clientArgs.CancellationToken)
+            if isNull jsonError then
                 return Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = { Data = value; Response = response })
-            with
-            | :? JsonException as ex ->
+
+            // an empty body without Content-Length (for example, chunked): nothing to deserialize, and it's not an error
+            elif bytesRead = 0L then
+                return Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = noData)
+
+            else
                 // a 2xx response whose body isn't the expected JSON is a failed request
-                return Response.fail(statusCode = statusCode, message = $"JSON deserialization failed: {ex.Message}",
+                return Response.fail(statusCode = statusCode, message = $"JSON deserialization failed: {jsonError.Message}",
                                      sizeBytes = dataSize, payload = noData)
+        else
+            if HttpImpl.streamTypedBody && clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead then
+                do! HttpImpl.bufferBody client response clientArgs.CancellationToken
+
+            if clientArgs.Logger.IsSome then
+                do! HttpImpl.tryLogResponse(clientArgs, response)
+
+            // a decompressed body has no Content-Length, so its length can only come from the buffered content
+            let buffered = clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead
+            let! respBodySize = HttpImpl.tryGetResponseBodyLength response buffered
+            let dataSize = reqSize + HttpImpl.calcResponseSizeWithBody (ValueOption.defaultValue 0L respBodySize) response
+
+            // reuses the already resolved length; for a decompressed body, checks the decompressed length instead
+            let! emptyBody = HttpImpl.isResponseBodyEmpty response buffered respBodySize
+
+            if not response.IsSuccessStatusCode then
+                return Response.fail(statusCode = statusCode, sizeBytes = dataSize, payload = noData)
+
+            // 204 No Content or an empty 2xx body: nothing to deserialize, and it's not an error
+            elif response.StatusCode = HttpStatusCode.NoContent || emptyBody then
+                return Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = noData)
+
+            else
+                try
+                    let! value = response.Content.ReadFromJsonAsync<'T>(jsonOptions, clientArgs.CancellationToken)
+                    return Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = { Data = value; Response = response })
+                with
+                | :? JsonException as ex ->
+                    // a 2xx response whose body isn't the expected JSON is a failed request
+                    return Response.fail(statusCode = statusCode, message = $"JSON deserialization failed: {ex.Message}",
+                                         sizeBytes = dataSize, payload = noData)
     }
 
     /// <summary>

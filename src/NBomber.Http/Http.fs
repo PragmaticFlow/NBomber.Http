@@ -456,6 +456,154 @@ let calcResponseSize (buffered: bool) (response: HttpResponseMessage) = valueTas
     return calcResponseSizeWithBody (ValueOption.defaultValue 0L bodySize) response
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Typed send: the response body is streamed into the deserializer.
+//
+// sendTyped sends with ResponseHeadersRead. A successful JSON body is then read through a counting stream directly
+// into the deserializer, which reads it in pooled chunks: the body is never copied into one large buffer, and its size
+// is still counted. Other responses (non-2xx, 204, an empty body, another charset, a traced request) are buffered,
+// like ResponseContentRead does, so their body stays readable.
+// ---------------------------------------------------------------------------------------------------------------
+
+#if NET8_0_OR_GREATER
+
+/// true: sendTyped streams a successful body (see readTypedBody). netstandard2.1 keeps the buffered send.
+let streamTypedBody = true
+
+/// Returns true when the Content-Type has no charset or a UTF-8 charset, so the JSON can be deserialized from the raw bytes.
+/// ReadFromJsonAsync transcodes other charsets, so such a body takes the buffered path. The raw value is checked without parsing.
+let private isUtf8Json (content: HttpContent) =
+    match content.Headers.NonValidated.TryGetValues "Content-Type" with
+    | true, values when values.Count > 0 ->
+        let mutable e = values.GetEnumerator()
+        e.MoveNext() |> ignore
+        let value = e.Current
+        let i = value.IndexOf("charset=", StringComparison.OrdinalIgnoreCase)
+        if i < 0 then true
+        else
+            let charset = value.AsSpan(i + 8).Trim().TrimStart('"')
+            charset.StartsWith("utf-8", StringComparison.OrdinalIgnoreCase)
+            || charset.StartsWith("utf8", StringComparison.OrdinalIgnoreCase)
+    | _ -> true
+
+/// The content as it was received: for a body decompressed by ClientHandler, the compressed original.
+let private receivedContent (content: HttpContent) =
+    match content with
+    | :? CountingDecompression.CountingDecompressedContent as c -> c.Original
+    | _ -> content
+
+/// Returns true when sendTyped streams the body into the deserializer: a 2xx response (not 204) that can have a body,
+/// whose body is not known to be empty, with a UTF-8 (or no) charset.
+let canStreamTypedBody (response: HttpResponseMessage) =
+    let content = response.Content
+    response.IsSuccessStatusCode
+    && response.StatusCode <> HttpStatusCode.NoContent
+    && not (isNull content)
+    && responseCanHaveBody response
+    && tryGetBodyLength (receivedContent content) <> ValueSome 0L
+    && isUtf8Json content
+
+/// The length of a body that was read to the end: Content-Length if the response has one, otherwise the bytes read.
+/// For a decompressed body, the compressed bytes received.
+let private streamedBodyLength (content: HttpContent) (bytesRead: int64) =
+    match content with
+    | :? CountingDecompression.CountingDecompressedContent as c ->
+        match tryGetBodyLength c.Original with
+        | ValueSome length -> length
+        | ValueNone -> c.CompressedBytesRead
+    | _ ->
+        match tryGetBodyLength content with
+        | ValueSome length -> length
+        | ValueNone -> bytesRead
+
+/// HttpClient.Timeout covers only the headers of a request sent with ResponseHeadersRead.
+/// sendTyped reads the body itself, so it applies the timeout to the body as well, as ResponseContentRead does.
+/// Returns null when the client has no timeout.
+let private createBodyTimeout (client: HttpClient) (ct: CancellationToken) =
+    if client.Timeout = Timeout.InfiniteTimeSpan then null
+    else
+        let cts = CancellationTokenSource.CreateLinkedTokenSource ct
+        cts.CancelAfter client.Timeout
+        cts
+
+let private isBodyTimeout (timeout: CancellationTokenSource) (ct: CancellationToken) (ex: exn) =
+    ex :? OperationCanceledException
+    && not (isNull timeout) && timeout.IsCancellationRequested && not ct.IsCancellationRequested
+
+/// The same exception that HttpClient throws when its Timeout elapses.
+let private timeoutException (client: HttpClient) : exn =
+    TaskCanceledException($"The request was canceled due to the configured HttpClient.Timeout of {client.Timeout.TotalSeconds} seconds elapsing.",
+                          TimeoutException())
+
+/// Reads the body to the end into memory, as ResponseContentRead does, with the client's timeout.
+/// On an error the response is disposed, so its connection is released.
+let bufferBody (client: HttpClient) (response: HttpResponseMessage) (ct: CancellationToken) : Task = task {
+    let timeout = createBodyTimeout client ct
+    try
+        try
+#if NET9_0_OR_GREATER
+            do! response.Content.LoadIntoBufferAsync(if isNull timeout then ct else timeout.Token)
+#else
+            // .NET 8 has no overload with a token: the body is buffered without the timeout
+            do! response.Content.LoadIntoBufferAsync()
+#endif
+        with ex ->
+            response.Dispose()
+            if isBodyTimeout timeout ct ex then raise (timeoutException client)
+            else Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+    finally
+        if not (isNull timeout) then timeout.Dispose()
+}
+
+/// Streams a successful body (see canStreamTypedBody) through a counting stream into the deserializer, with the client's timeout.
+/// Returns the value, the JSON error (null if none), the number of body bytes read (decompressed) and the body size
+/// as it was received (see streamedBodyLength).
+/// After a JSON error, the rest of the body is read, so the whole body is counted and the connection can be reused.
+/// On any other error the response is disposed, so its connection is released.
+let readTypedBody<'T> (client: HttpClient) (response: HttpResponseMessage) (options: JsonSerializerOptions) (ct: CancellationToken) = task {
+    let timeout = createBodyTimeout client ct
+    let token = if isNull timeout then ct else timeout.Token
+    let content = response.Content
+    try
+        try
+            let! stream = content.ReadAsStreamAsync token
+            use counting = new CountingDecompression.ByteCountingReadStream(stream)
+
+            // caught in this state machine: a nested task for the try/with would allocate one more per request
+            let mutable value = Unchecked.defaultof<'T>
+            let mutable jsonError: JsonException = null
+            try
+                let! v = JsonSerializer.DeserializeAsync<'T>(counting, options, token)
+                value <- v
+            with
+            | :? JsonException as ex -> jsonError <- ex
+
+            if not (isNull jsonError) then
+                do! counting.CopyToAsync(Stream.Null, token)
+
+            return struct (value, jsonError, counting.BytesRead, streamedBodyLength content counting.BytesRead)
+        with ex ->
+            response.Dispose()
+            if isBodyTimeout timeout ct ex then return raise (timeoutException client)
+            else
+                Runtime.ExceptionServices.ExceptionDispatchInfo.Throw ex
+                return Unchecked.defaultof<_>
+    finally
+        if not (isNull timeout) then timeout.Dispose()
+}
+
+#else
+
+let streamTypedBody = false
+let canStreamTypedBody (_: HttpResponseMessage) = false
+let bufferBody (_: HttpClient) (_: HttpResponseMessage) (_: CancellationToken) : Task = Task.CompletedTask
+
+let readTypedBody<'T> (_: HttpClient) (_: HttpResponseMessage) (_: JsonSerializerOptions) (_: CancellationToken)
+    : Task<struct ('T * JsonException * int64 * int64)> =
+    raise (NotSupportedException "The typed body is streamed only on .NET 8 and later.")
+
+#endif
+
 let tryLogRequest (clientArgs: HttpClientArgs, request: HttpRequestMessage) = backgroundTask {
     try
         match clientArgs.Logger with

@@ -61,7 +61,8 @@ type Http =
     /// The reported size still counts the bytes received over the network: the compressed body, and the original
     /// <c>Content-Length</c> and <c>Content-Encoding</c> headers, which are removed from the decompressed response.
     /// One exception: a body without <c>Content-Length</c> (for example, chunked) that is read with
-    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> is not counted, because it isn't received when the step ends.
+    /// <see cref="HttpCompletionOption.ResponseHeadersRead"/> is not counted by <c>send</c>, because it isn't received when the step ends.
+    /// The typed send (<c>sendTyped</c>, <c>SendRequest&lt;T&gt;</c>) reads the body in the step, so it always counts it.
     /// This applies only to this client: an <see cref="HttpClient"/> created with .NET <c>AutomaticDecompression</c>
     /// reports the decompressed body size.
     /// </param>
@@ -142,6 +143,12 @@ type Http =
     /// - 204 No Content or an empty body: OK, and <c>Data</c> is <c>default(T)</c>.
     /// - 2xx with a body that isn't valid JSON for <typeparamref name="T"/>: failed. The status code is kept, and <c>Message</c> contains the deserialization error.
     /// - Non-2xx: failed, and the body isn't deserialized (<c>Data</c> is <c>default(T)</c>). Read <c>Response.Content</c> to inspect it.
+    ///
+    /// On .NET 8 and later, the body of a 2xx response is streamed into the deserializer: it is not copied into one buffer first.
+    /// The body is still read in the step (the latency includes it) and its size is counted.
+    /// Because the body is consumed, <c>Response.Content</c> of a 2xx response can't be read again.
+    /// The other responses (non-2xx, 204, an empty body, a charset other than UTF-8, or a request with a logger) are buffered
+    /// as with <see cref="HttpCompletionOption.ResponseContentRead"/>, so their body can be read.
     /// </remarks>
     [<Obsolete("Use the httpClient.SendRequest<T>(request) extension method instead.")>]
     static member Send<'T>(client: HttpClient, request: HttpRequestMessage) =
@@ -166,6 +173,12 @@ type Http =
     /// - 204 No Content or an empty body: OK, and <c>Data</c> is <c>default(T)</c>.
     /// - 2xx with a body that isn't valid JSON for <typeparamref name="T"/>: failed. The status code is kept, and <c>Message</c> contains the deserialization error.
     /// - Non-2xx: failed, and the body isn't deserialized (<c>Data</c> is <c>default(T)</c>). Read <c>Response.Content</c> to inspect it.
+    ///
+    /// On .NET 8 and later, the body of a 2xx response is streamed into the deserializer: it is not copied into one buffer first.
+    /// The body is still read in the step (the latency includes it) and its size is counted.
+    /// Because the body is consumed, <c>Response.Content</c> of a 2xx response can't be read again.
+    /// The other responses (non-2xx, 204, an empty body, a charset other than UTF-8, or a request with a logger) are buffered
+    /// as with <see cref="HttpCompletionOption.ResponseContentRead"/>, so their body can be read.
     /// </remarks>
     [<Obsolete("Use the httpClient.SendRequest<T>(request, ...) extension method instead. Pass the client arguments as optional parameters: jsonOptions, logger, traceId, httpCompletion, cancellationToken.")>]
     static member Send<'T>(client: HttpClient, clientArgs: HttpClientArgs, request: HttpRequestMessage) =
@@ -231,6 +244,12 @@ type HttpExt =
     /// - 204 No Content or an empty body: OK, and <c>Data</c> is <c>default(T)</c>.
     /// - 2xx with a body that isn't valid JSON for <typeparamref name="T"/>: failed. The status code is kept, and <c>Message</c> contains the deserialization error.
     /// - Non-2xx: failed, and the body isn't deserialized (<c>Data</c> is <c>default(T)</c>). Read <c>Response.Content</c> to inspect it.
+    ///
+    /// On .NET 8 and later, the body of a 2xx response is streamed into the deserializer: it is not copied into one buffer first.
+    /// The body is still read in the step (the latency includes it) and its size is counted.
+    /// Because the body is consumed, <c>Response.Content</c> of a 2xx response can't be read again.
+    /// The other responses (non-2xx, 204, an empty body, a charset other than UTF-8, or a request with a logger) are buffered
+    /// as with <see cref="HttpCompletionOption.ResponseContentRead"/>, so their body can be read.
     /// </remarks>
     [<Extension>]
     static member SendRequest<'T>(client: HttpClient,
