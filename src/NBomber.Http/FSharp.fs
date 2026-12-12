@@ -98,19 +98,20 @@ type Http =
             if requestTimeout.HasValue then requestTimeout.Value
             else HttpImpl.defaultRequestTimeout
 
+        let version =
+            if isNull httpVersion then null
+            else Version.Parse httpVersion
+
+        // one handler at most in front of SocketsHttpHandler: it sets the version and decompresses (see ClientHandler)
         let handler =
             HttpImpl.createSocketsHandler maxConnectionsPerServer lifetime dnsSelection
-            |> HttpImpl.withDecompression automaticDecompression
+            |> HttpImpl.withClientHandler version versionPolicy automaticDecompression
 
-        let client =
-            if isNull httpVersion then
-                new HttpClient(handler)
-            else
-                let version = Version.Parse httpVersion
-                let client = new HttpClient(new HttpImpl.HttpVersionHandler(handler, version, versionPolicy))
-                client.DefaultRequestVersion <- version
-                client.DefaultVersionPolicy <- versionPolicy
-                client
+        let client = new HttpClient(handler)
+
+        if not (isNull version) then
+            client.DefaultRequestVersion <- version
+            client.DefaultVersionPolicy <- versionPolicy
 
         client.Timeout <- timeout
         client
@@ -160,7 +161,7 @@ type Http =
     static member withVersion (version: string) (req: HttpRequestMessage) =
         req.Version <- Version.Parse version
 #if NET8_0_OR_GREATER
-        req.Options.Set(HttpImpl.HttpVersionHandler.ExplicitVersionKey, true)
+        req.Options.Set(CountingDecompression.ClientHandler.ExplicitVersionKey, true)
 #endif
         req
 
@@ -177,9 +178,9 @@ type Http =
 
     /// Populates request body by serializing data record to JSON format.
     /// Also, it adds HTTP header: "Content-Type: application/json".
-    static member withJsonBody2 (data: 'T) (options: JsonSerializerOptions) (req: HttpRequestMessage) =        
+    static member withJsonBody2 (data: 'T) (options: JsonSerializerOptions) (req: HttpRequestMessage) =
         let bytes = JsonSerializer.SerializeToUtf8Bytes(data, options)
-        let content = new ByteArrayContent(bytes)        
+        let content = new ByteArrayContent(bytes)
         content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", CharSet = "utf-8")
         req.Content <- content
         req

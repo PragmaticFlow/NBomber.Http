@@ -13,32 +13,6 @@ open System.Threading.Tasks
 open IcedTasks
 open NBomber.Http.Constants
 
-#if NET8_0_OR_GREATER
-/// Sets the HTTP version and version policy on every request, because <see cref="HttpClient.DefaultRequestVersion"/>
-/// is not used for requests sent with <c>SendAsync(HttpRequestMessage)</c>.
-/// Requests with a version set by <c>withVersion</c> are not changed: the request's version has priority over the client's version.
-type internal HttpVersionHandler(innerHandler: HttpMessageHandler, version: Version, versionPolicy: HttpVersionPolicy) =
-    inherit DelegatingHandler(innerHandler)
-
-    /// Marks a request whose version was set with <c>withVersion</c>.
-    static member val ExplicitVersionKey = HttpRequestOptionsKey<bool>("NBomber.Http.ExplicitVersion")
-
-    member this.SetVersion(request: HttpRequestMessage) =
-        match request.Options.TryGetValue HttpVersionHandler.ExplicitVersionKey with
-        | true, true -> ()
-        | _ ->
-            request.Version <- version
-            request.VersionPolicy <- versionPolicy
-
-    override this.SendAsync(request, cancellationToken) =
-        this.SetVersion(request)
-        base.SendAsync(request, cancellationToken)
-
-    override this.Send(request, cancellationToken) =
-        this.SetVersion(request)
-        base.Send(request, cancellationToken)
-#endif
-
 let mutable globalJsonSerializerOptions = JsonSerializerOptions.Web
 
 /// Default client arguments for send/sendTyped. It is safe to share because HttpClientArgs is immutable.
@@ -54,7 +28,7 @@ let createSocketsHandler (maxConnectionsPerServer: int) (pooledConnectionLifetim
         PooledConnectionIdleTimeout = TimeSpan.FromMinutes 1.5,
         MaxConnectionsPerServer = maxConnectionsPerServer,
         EnableMultipleHttp2Connections = true,
-        // decompression is done by CountingDecompressionHandler (see withDecompression),
+        // decompression is done by ClientHandler (see withClientHandler),
         // because the compressed bytes can't be counted once this handler has decompressed them
         AutomaticDecompression = DecompressionMethods.None
     )
@@ -68,12 +42,13 @@ let createSocketsHandler (maxConnectionsPerServer: int) (pooledConnectionLifetim
 
     socketsHandler
 
-/// Puts a <see cref="CountingDecompression.CountingDecompressionHandler"/> in front of the handler when
-/// <paramref name="methods"/> enables a supported method (gzip or br). Otherwise returns the handler unchanged.
-let withDecompression (methods: DecompressionMethods) (inner: HttpMessageHandler) : HttpMessageHandler =
+/// Puts a <see cref="CountingDecompression.ClientHandler"/> in front of the handler when the client sets a version
+/// (<paramref name="version"/> is not null) or enables a supported decompression method (gzip or br).
+/// Otherwise returns the handler unchanged, so a request goes through no extra layer.
+let withClientHandler (version: Version) (versionPolicy: HttpVersionPolicy) (methods: DecompressionMethods) (inner: HttpMessageHandler) =
     let methods = methods &&& CountingDecompression.supportedMethods
-    if methods = DecompressionMethods.None then inner
-    else new CountingDecompression.CountingDecompressionHandler(inner, methods)
+    if isNull version && methods = DecompressionMethods.None then inner
+    else new CountingDecompression.ClientHandler(inner, version, versionPolicy, methods)
 #endif
 
 let getHostName (request: HttpRequestMessage) =
@@ -378,7 +353,7 @@ let calcRequestSize (request: HttpRequestMessage) =
 
     int64 headSize + bodySize
 
-/// The content headers as they were received. A body decompressed by CountingDecompressionHandler has lost
+/// The content headers as they were received. A body decompressed by ClientHandler has lost
 /// Content-Length and the decoded Content-Encoding value, so the headers of the original content are used.
 let private receivedContentHeaders (content: HttpContent) =
     match content with
@@ -422,7 +397,7 @@ let private calcResponseHeadSize (response: HttpResponseMessage) =
 /// content stream: reading the stream of an unbuffered response consumes it, and the caller could no
 /// longer read the body.</para>
 ///
-/// <para>A body decompressed by CountingDecompressionHandler (createDefaultClient with automaticDecompression)
+/// <para>A body decompressed by ClientHandler (createDefaultClient with automaticDecompression)
 /// is counted with its COMPRESSED length, the bytes that were received: the original Content-Length if there was one
 /// (known also for an unbuffered response), otherwise the compressed bytes read while the body was buffered.</para>
 ///
@@ -453,7 +428,7 @@ let tryGetResponseBodyLength (response: HttpResponseMessage) (buffered: bool) = 
 /// Returns true when the response body that the caller reads is empty, so there is nothing to deserialize.
 /// <paramref name="bodySize"/> is the result of <see cref="tryGetResponseBodyLength"/>.
 ///
-/// <para>For a body decompressed by CountingDecompressionHandler, the size is the compressed size, which is not 0 even
+/// <para>For a body decompressed by ClientHandler, the size is the compressed size, which is not 0 even
 /// for an empty body (an empty gzip body has about 20 bytes). The decompressed length is then checked instead,
 /// which is possible only for a buffered body.</para>
 let isResponseBodyEmpty (response: HttpResponseMessage) (buffered: bool) (bodySize: int64 voption) = backgroundTask {

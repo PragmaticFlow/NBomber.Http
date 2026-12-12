@@ -2,7 +2,7 @@
 ///
 /// <para>With <c>SocketsHttpHandler.AutomaticDecompression</c>, .NET decompresses the body inside the handler and
 /// removes Content-Length: a handler outside it can't see the compressed bytes any more, so the reported size would be
-/// the decompressed size. <see cref="CountingDecompressionHandler"/> replaces that decompression in
+/// the decompressed size. <see cref="ClientHandler"/> replaces that decompression in
 /// <c>createDefaultClient</c> and works like the .NET DecompressionHandler
 /// (dotnet/runtime: System.Net.Http/src/System/Net/Http/SocketsHttpHandler/DecompressionHandler.cs),
 /// but it reads the compressed body through a stream that counts the bytes.</para>
@@ -26,6 +26,9 @@ let private Gzip = "gzip"
 
 [<Literal>]
 let private Brotli = "br"
+
+[<Literal>]
+let private AcceptEncodingHeader = "Accept-Encoding"
 
 /// The methods this handler can decompress. Other flags (Deflate, or the extra flags of DecompressionMethods.All) are ignored.
 let supportedMethods = DecompressionMethods.GZip ||| DecompressionMethods.Brotli
@@ -183,11 +186,28 @@ type CountingDecompressedContent private (original: HttpContent, encoding: strin
 
         base.Dispose(disposing)
 
-/// Decompresses response bodies like <c>SocketsHttpHandler.AutomaticDecompression</c>, but counts the compressed bytes
-/// (see <see cref="CountingDecompressedContent"/>). The inner handler must not decompress itself.
-type CountingDecompressionHandler(innerHandler: HttpMessageHandler, methods: DecompressionMethods) =
+/// The one handler that <c>createDefaultClient</c> puts in front of <c>SocketsHttpHandler</c>. It does two jobs in one layer,
+/// so a request goes through one extra handler at most:
+///
+/// <para>1. HTTP version. It sets the client's version and version policy on every request, because
+/// <see cref="HttpClient.DefaultRequestVersion"/> is not used for requests sent with <c>SendAsync(HttpRequestMessage)</c>.
+/// A request with a version set by <c>withVersion</c> is not changed: the request's version has priority over the client's version.
+/// <paramref name="version"/> is null when the client doesn't set a version.</para>
+///
+/// <para>2. Decompression. It decompresses response bodies like <c>SocketsHttpHandler.AutomaticDecompression</c>, but counts
+/// the compressed bytes (see <see cref="CountingDecompressedContent"/>). The inner handler must not decompress itself.
+/// <paramref name="methods"/> is <c>None</c> when the client doesn't decompress.</para>
+///
+/// The handler is on the path of every request, so the common case is kept cheap:
+/// - <c>request.Options</c> is read only when the version must change, because its getter allocates a dictionary;
+/// - Accept-Encoding is added as one precomputed raw value when the request has none;
+/// - Content-Encoding is read without parsing, and a response without it is returned unchanged;
+/// - without decompression, the inner task is returned directly, with no async state machine.
+type ClientHandler(innerHandler: HttpMessageHandler, version: Version, versionPolicy: HttpVersionPolicy, methods: DecompressionMethods) =
     inherit DelegatingHandler(innerHandler)
 
+    let methods = methods &&& supportedMethods
+    let decompress = methods <> DecompressionMethods.None
     let gzipEnabled = methods.HasFlag DecompressionMethods.GZip
     let brotliEnabled = methods.HasFlag DecompressionMethods.Brotli
 
@@ -197,23 +217,46 @@ type CountingDecompressionHandler(innerHandler: HttpMessageHandler, methods: Dec
         if brotliEnabled then Brotli
     |]
 
+    // the raw value for a request without Accept-Encoding: the same bytes as the typed values ("gzip, br")
+    let acceptEncodingRaw = String.Join(", ", enabledEncodings)
+
     // created once and shared by all requests, like .NET does (the values are immutable)
     let acceptEncodingValues = enabledEncodings |> Array.map(fun e -> Headers.StringWithQualityHeaderValue e)
 
     let isEncoding (expected: string) (value: string) =
         String.Equals(value, expected, StringComparison.OrdinalIgnoreCase)
 
+    /// Marks a request whose version was set with <c>withVersion</c>.
+    static member val ExplicitVersionKey = HttpRequestOptionsKey<bool>("NBomber.Http.ExplicitVersion")
+
+    member this.SetVersion(request: HttpRequestMessage) =
+        // a request that already has the client's version and policy needs no change, whether it was set explicitly or not
+        if not (isNull version) && (request.Version <> version || request.VersionPolicy <> versionPolicy) then
+            match request.Options.TryGetValue ClientHandler.ExplicitVersionKey with
+            | true, true -> ()
+            | _ ->
+                request.Version <- version
+                request.VersionPolicy <- versionPolicy
+
     /// Adds each enabled encoding that the request doesn't accept yet, like .NET does. Only the name is compared:
     /// a user value with a quality (for example, "gzip;q=0.5") is kept as it is, and "gzip" isn't added again.
     member this.PrepareRequest(request: HttpRequestMessage) =
-        let acceptEncoding = request.Headers.AcceptEncoding
-        for value in acceptEncodingValues do
-            if not (acceptEncoding |> Seq.exists(fun v -> isEncoding value.Value v.Value)) then
-                acceptEncoding.Add(value)
+        let headers = request.Headers
+        if not (headers.NonValidated.Contains AcceptEncodingHeader) then
+            headers.TryAddWithoutValidation(AcceptEncodingHeader, acceptEncodingRaw) |> ignore
+        else
+            let acceptEncoding = headers.AcceptEncoding
+            for value in acceptEncodingValues do
+                let mutable found = false
+                for v in acceptEncoding do
+                    if isEncoding value.Value v.Value then found <- true
+                if not found then
+                    acceptEncoding.Add(value)
 
     member this.ProcessResponse(response: HttpResponseMessage) =
         let content = response.Content
-        if not (isNull content) then
+        // most responses have no Content-Encoding: checked without parsing the typed collection
+        if not (isNull content) && content.Headers.NonValidated.Contains ContentEncodingHeader then
             let encodings = content.Headers.ContentEncoding
             if encodings.Count > 0 then
                 let last = Seq.last encodings
@@ -229,16 +272,24 @@ type CountingDecompressionHandler(innerHandler: HttpMessageHandler, methods: Dec
         response
 
     override this.SendAsync(request, cancellationToken) =
-        this.PrepareRequest(request)
-        // base can't be used inside the task closure
-        let sending = base.SendAsync(request, cancellationToken)
-        task {
-            let! response = sending
-            return this.ProcessResponse(response)
-        }
+        this.SetVersion(request)
+        if not decompress then
+            base.SendAsync(request, cancellationToken)
+        else
+            this.PrepareRequest(request)
+            // base can't be used inside the task closure
+            let sending = base.SendAsync(request, cancellationToken)
+            task {
+                let! response = sending
+                return this.ProcessResponse(response)
+            }
 
     override this.Send(request, cancellationToken) =
-        this.PrepareRequest(request)
-        this.ProcessResponse(base.Send(request, cancellationToken))
+        this.SetVersion(request)
+        if not decompress then
+            base.Send(request, cancellationToken)
+        else
+            this.PrepareRequest(request)
+            this.ProcessResponse(base.Send(request, cancellationToken))
 
 #endif
