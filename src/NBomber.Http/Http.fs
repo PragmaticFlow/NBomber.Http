@@ -88,6 +88,42 @@ let getRequestTarget (request: HttpRequestMessage) =
     elif uri.IsAbsoluteUri then uri.PathAndQuery
     else uri.OriginalString
 
+#if NET8_0_OR_GREATER
+/// Size of one header as HTTP/1.1 sends it: "Name: value1, value2\r\n".
+/// The values are the ones that the handler writes (<see cref="HttpHeaders.NonValidated"/>): raw values are not parsed,
+/// and the struct enumerator of <see cref="HeaderStringValues"/> allocates no array.
+let private headerSize (name: string) (values: HeaderStringValues) =
+    let lineSize = Encoding.UTF8.GetByteCount(name) + HeaderSeparatorLength + CrlfLength
+
+    // Set-Cookie can't be joined with ", " (a cookie can contain a comma), so each value is a separate line
+    if String.Equals(name, "Set-Cookie", StringComparison.OrdinalIgnoreCase) then
+        let mutable size = 0
+        for v in values do
+            size <- size + lineSize + Encoding.UTF8.GetByteCount v
+        size
+    else
+        // User-Agent and Server values (products) are separated by a space, other values by ", "
+        let separatorSize =
+            if String.Equals(name, "User-Agent", StringComparison.OrdinalIgnoreCase)
+               || String.Equals(name, "Server", StringComparison.OrdinalIgnoreCase) then SpaceLength
+            else HeaderValueSeparatorLength
+
+        let mutable size = lineSize
+        let mutable count = 0
+        for v in values do
+            size <- size + Encoding.UTF8.GetByteCount v
+            count <- count + 1
+
+        size + (max 0 (count - 1)) * separatorSize
+
+/// The headers are read with <see cref="HttpHeaders.NonValidated"/>: the validating enumerator parses every raw value
+/// and makes a string[] for each header, which was a large share of the allocations of a send.
+let private headersSize (headers: HttpHeaders) =
+    let mutable size = 0
+    for h in headers.NonValidated do
+        size <- size + headerSize h.Key h.Value
+    size
+#else
 /// Size of one header as HTTP/1.1 sends it: "Name: value1, value2\r\n".
 let private headerSize (name: string) (values: seq<string>) =
     let lineSize = Encoding.UTF8.GetByteCount(name) + HeaderSeparatorLength + CrlfLength
@@ -115,6 +151,7 @@ let private headersSize (headers: HttpHeaders) =
     for h in headers do
         size <- size + headerSize h.Key h.Value
     size
+#endif
 
 /// Returns the body length from the Content-Length header that was really sent, or ValueNone if there is none:
 /// - a request body sent with an unknown length (for example, JsonContent or a non-seekable StreamContent):
@@ -129,6 +166,18 @@ let private headersSize (headers: HttpHeaders) =
 let tryGetBodyLength (content: HttpContent) =
     if isNull content then ValueNone
     else
+#if NET8_0_OR_GREATER
+        // NonValidated: no string[] and no enumerator, as with TryGetValues
+        match content.Headers.NonValidated.TryGetValues ContentLengthHeader with
+        | true, values when values.Count > 0 ->
+            let mutable e = values.GetEnumerator()
+            e.MoveNext() |> ignore
+            match Int64.TryParse e.Current with
+            | true, length -> ValueSome length
+            | _            -> ValueNone
+
+        | _ -> ValueNone
+#else
         match content.Headers.TryGetValues ContentLengthHeader with
         | true, values ->
             match Seq.tryHead values with
@@ -139,6 +188,7 @@ let tryGetBodyLength (content: HttpContent) =
             | None -> ValueNone
 
         | _ -> ValueNone
+#endif
 
 /// A write-only pass-through stream that counts the bytes written. It never disposes the inner stream:
 /// the transport stream belongs to the handler.
