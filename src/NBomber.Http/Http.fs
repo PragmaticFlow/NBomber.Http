@@ -61,9 +61,35 @@ let parseMethod (method: string) =
     HttpMethod(method)
 #endif
 
-let getHostName (request: HttpRequestMessage) =
-    if isNull request.RequestUri then ""
-    else request.RequestUri.Authority
+let private digitCount (value: int) =
+    let mutable n = 1
+    let mutable v = value / 10
+    while v > 0 do
+        n <- n + 1
+        v <- v / 10
+    n
+
+/// The byte length of the Host header value that the handler creates from the RequestUri: "localhost:5000".
+/// It is calculated like SocketsHttpHandler makes the value: the IDN (punycode) host, in brackets for IPv6,
+/// and ":port" only for a port that is not the default one. Uri.Authority is not used: it allocates a new string
+/// on every call, and it has the Unicode form of an IDN host, which is not what is sent.
+let private hostValueLength (uri: Uri) =
+    if isNull uri || not uri.IsAbsoluteUri then 0
+    else
+        let host = Encoding.UTF8.GetByteCount uri.IdnHost
+        let brackets = if uri.HostNameType = UriHostNameType.IPv6 then 2 else 0
+        let port = if uri.IsDefaultPort then 0 else 1 + digitCount uri.Port
+        host + brackets + port
+
+/// The names of the status codes, created once, so a response doesn't format its status code (Enum.ToString allocates).
+/// The values are the same as HttpStatusCode.ToString(): the name, or the number for a code without a name.
+let private statusCodeNames = Array.init 600 (fun code -> (enum<HttpStatusCode> code).ToString())
+
+/// The same string as statusCode.ToString(), without an allocation for codes 0-599.
+let statusCodeToString (statusCode: HttpStatusCode) =
+    let code = int statusCode
+    if code >= 0 && code < statusCodeNames.Length then statusCodeNames[code]
+    else statusCode.ToString()
 
 /// The request target in the request line. Without a proxy, HTTP/1.1 sends only the path and query ("/users?id=1"),
 /// not the absolute URI: the host is sent in the Host header.
@@ -351,7 +377,7 @@ let calcRequestSize (request: HttpRequestMessage) =
     let hostHeaderSize =
         // "Host: localhost:5000\r\n": one value, so it is calculated directly, without a collection for headerSize
         if isNull request.Headers.Host then
-            HostHeaderLength + HeaderSeparatorLength + Encoding.UTF8.GetByteCount(getHostName request) + CrlfLength
+            HostHeaderLength + HeaderSeparatorLength + hostValueLength request.RequestUri + CrlfLength
         else 0 // the user's Host header is counted in request.Headers
 
     let contentHeadersSize =

@@ -197,7 +197,9 @@ type Http =
     static member withJsonBody2 (data: 'T) (options: JsonSerializerOptions) (req: HttpRequestMessage) =
         let bytes = JsonSerializer.SerializeToUtf8Bytes(data, options)
         let content = new ByteArrayContent(bytes)
-        content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", CharSet = "utf-8")
+        // a raw value: the same bytes as MediaTypeHeaderValue("application/json", CharSet = "utf-8"), but the handler
+        // and the size calculation don't have to format a typed value on every request
+        content.Headers.TryAddWithoutValidation("Content-Type", "application/json; charset=utf-8") |> ignore
         req.Content <- content
         req
 
@@ -259,9 +261,9 @@ type Http =
 
         return
             if response.IsSuccessStatusCode then
-                Response.ok(statusCode = response.StatusCode.ToString(), sizeBytes = dataSize, payload = response)
+                Response.ok(statusCode = HttpImpl.statusCodeToString response.StatusCode, sizeBytes = dataSize, payload = response)
             else
-                Response.fail(statusCode = response.StatusCode.ToString(), sizeBytes = dataSize, payload = response)
+                Response.fail(statusCode = HttpImpl.statusCodeToString response.StatusCode, sizeBytes = dataSize, payload = response)
     }
 
     static member send (client: HttpClient) (request: HttpRequestMessage) =
@@ -293,7 +295,7 @@ type Http =
         let reqSize = HttpImpl.calcRequestSize request
         HttpImpl.restoreRequestBody request originalContent
 
-        let statusCode = response.StatusCode.ToString()
+        let statusCode = HttpImpl.statusCodeToString response.StatusCode
         let noData = { Data = Unchecked.defaultof<'T>; Response = response }
         let jsonOptions = clientArgs.JsonSerializerOptions |> Option.defaultValue Http.GlobalJsonSerializerOptions
 
