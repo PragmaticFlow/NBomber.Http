@@ -15,7 +15,9 @@ public class User
 /// The response is selected by the request path:
 /// - /text: a text body with Content-Length;
 /// - /user: a JSON body with Content-Length;
-/// - /chunked: a text body without a known length (as a chunked HTTP/1.1 response).
+/// - /chunked: a text body without a known length (as a chunked HTTP/1.1 response);
+/// - /users: <see cref="UsersBody"/> as a JSON stream with Content-Length that is not buffered yet,
+///   like the content of a SocketsHttpHandler response.
 /// A request body is read to the end, as a real handler sends it.
 public sealed class StubHandler : HttpMessageHandler
 {
@@ -25,6 +27,9 @@ public sealed class StubHandler : HttpMessageHandler
     static readonly byte[] JsonBody = Encoding.UTF8.GetBytes("""{"userId":7,"title":"anton"}""");
     static readonly MediaTypeHeaderValue TextType = new("text/plain") { CharSet = "utf-8" };
     static readonly MediaTypeHeaderValue JsonType = new("application/json") { CharSet = "utf-8" };
+
+    /// The JSON body of the /users response. Set it before the first request.
+    public static byte[] UsersBody = [];
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
@@ -44,20 +49,31 @@ public sealed class StubHandler : HttpMessageHandler
     {
         var path = request.RequestUri!.AbsolutePath;
 
+        // POST /users stores the users: an empty 200 response, like the LoadTestingToolsBench TargetApi
+        if (path == "/users" && request.Method == HttpMethod.Post)
+        {
+            var empty = new ByteArrayContent([]);
+            empty.Headers.ContentLength = 0;
+            return new HttpResponseMessage(HttpStatusCode.OK) { Content = empty, RequestMessage = request, Version = System.Net.HttpVersion.Version11 };
+        }
+
         HttpContent content = path switch
         {
             "/user"    => new ByteArrayContent(JsonBody),
             "/chunked" => new StreamContent(new NonSeekableStream(TextBody)),
+            "/users"   => new StreamContent(new NonSeekableStream(UsersBody)),
             _          => new ByteArrayContent(TextBody)
         };
 
-        content.Headers.ContentType = path == "/user" ? JsonType : TextType;
+        content.Headers.ContentType = path is "/user" or "/users" ? JsonType : TextType;
 
         // SocketsHttpHandler puts the received Content-Length header into the collection.
         // ByteArrayContent only calculates it when the ContentLength property is read, so it is set here explicitly,
         // otherwise the response would not look like a real one.
         if (content is ByteArrayContent)
             content.Headers.ContentLength = path == "/user" ? JsonBody.Length : TextBody.Length;
+        else if (path == "/users")
+            content.Headers.ContentLength = UsersBody.Length;
 
         var response = new HttpResponseMessage(HttpStatusCode.OK)
         {
