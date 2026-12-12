@@ -22,8 +22,9 @@ let defaultClientArgs = HttpClientArgs.create(CancellationToken.None)
 let defaultPooledConnectionLifetime = TimeSpan.FromMinutes 3.0
 let defaultRequestTimeout = TimeSpan.FromMinutes 1.0
 
-let createSocketsHandler (maxConnectionsPerServer: int) (pooledConnectionLifetime: TimeSpan) (dnsSelection: DnsSelection) =
+let createSocketsHandler (maxConnectionsPerServer: int) (pooledConnectionLifetime: TimeSpan) (dnsSelection: DnsSelection) (allowAutoRedirect: bool) =
     let socketsHandler = new SocketsHttpHandler(
+        AllowAutoRedirect = allowAutoRedirect,
         PooledConnectionLifetime = pooledConnectionLifetime,
         PooledConnectionIdleTimeout = TimeSpan.FromMinutes 1.5,
         MaxConnectionsPerServer = maxConnectionsPerServer,
@@ -49,6 +50,15 @@ let withClientHandler (version: Version) (versionPolicy: HttpVersionPolicy) (met
     let methods = methods &&& CountingDecompression.supportedMethods
     if isNull version && methods = DecompressionMethods.None then inner
     else new CountingDecompression.ClientHandler(inner, version, versionPolicy, methods)
+#endif
+
+/// The HttpMethod for a method name. On .NET 8 and later, a known method (GET, POST, ...) returns its static instance
+/// instead of a new HttpMethod for each request.
+let parseMethod (method: string) =
+#if NET8_0_OR_GREATER
+    HttpMethod.Parse method
+#else
+    HttpMethod(method)
 #endif
 
 let getHostName (request: HttpRequestMessage) =

@@ -23,6 +23,15 @@ public static class ScenarioData
 {
     public const int UsersPerRequest = 20;
 
+    /// The local build creates the requests from a Uri made once (an API added after 7.1.0-beta.0),
+    /// the compared NuGet package from the URL string, as the scenario did before.
+    public static HttpRequestMessage CreateRequest(string method, Uri uri) =>
+#if NBOMBER_HTTP_PACKAGE
+        NBomberHttp.CreateRequest(method, uri.OriginalString);
+#else
+        NBomberHttp.CreateRequest(method, uri);
+#endif
+
     public static BenchUser[] CreateUsers(int dataSize) =>
         Enumerable.Range(1, UsersPerRequest)
             .Select(i => new BenchUser(i, $"User {i}", $"user{i}@example.com", RandomNumberGenerator.GetBytes(dataSize)))
@@ -42,7 +51,7 @@ public class LoopbackScenarioBenchmarks
     WebApplication _app = null!;
     HttpClient _client = null!;
     BenchUser[] _users = null!;
-    string _usersUrl = "";
+    Uri _usersUri = null!;
 
     [GlobalSetup]
     public async Task Setup()
@@ -64,7 +73,7 @@ public class LoopbackScenarioBenchmarks
         await _app.StartAsync();
 
         var address = _app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.First();
-        _usersUrl = $"{address}/users";
+        _usersUri = new Uri($"{address}/users");
 
         _client = NBomberHttp.CreateDefaultClient(
             pooledConnectionLifetime: Timeout.InfiniteTimeSpan,
@@ -87,8 +96,8 @@ public class LoopbackScenarioBenchmarks
 
     async Task<long> PostAndGet()
     {
-        var post = await NBomberHttp.Send(_client, NBomberHttp.CreateRequest("POST", _usersUrl).WithJsonBody(_users, null));
-        var get = await NBomberHttp.Send<BenchUser[]>(_client, NBomberHttp.CreateRequest("GET", _usersUrl));
+        var post = await NBomberHttp.Send(_client, ScenarioData.CreateRequest("POST", _usersUri).WithJsonBody(_users, null));
+        var get = await NBomberHttp.Send<BenchUser[]>(_client, ScenarioData.CreateRequest("GET", _usersUri));
 
         if (get.IsError || get.Payload.Value.Data?.Length != ScenarioData.UsersPerRequest)
             throw new InvalidOperationException($"unexpected response: {get.StatusCode} {get.Message}");
@@ -102,6 +111,8 @@ public class LoopbackScenarioBenchmarks
 /// The /users response is a stream with Content-Length that is not buffered yet, like a response from SocketsHttpHandler.
 public class InMemoryScenarioBenchmarks
 {
+    static readonly Uri UsersUri = new($"{StubHandler.BaseUrl}/users");
+
     [Params(0, 1024)]
     public int DataSize;
 
@@ -122,8 +133,8 @@ public class InMemoryScenarioBenchmarks
     [Benchmark]
     public async Task<long> PostAndGet()
     {
-        var post = await NBomberHttp.Send(_client, NBomberHttp.CreateRequest("POST", $"{StubHandler.BaseUrl}/users").WithJsonBody(_users, null));
-        var get = await NBomberHttp.Send<BenchUser[]>(_client, NBomberHttp.CreateRequest("GET", $"{StubHandler.BaseUrl}/users"));
+        var post = await NBomberHttp.Send(_client, ScenarioData.CreateRequest("POST", UsersUri).WithJsonBody(_users, null));
+        var get = await NBomberHttp.Send<BenchUser[]>(_client, ScenarioData.CreateRequest("GET", UsersUri));
 
         if (get.IsError || get.Payload.Value.Data?.Length != ScenarioData.UsersPerRequest)
             throw new InvalidOperationException($"unexpected response: {get.StatusCode} {get.Message}");

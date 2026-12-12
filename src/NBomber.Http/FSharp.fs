@@ -71,6 +71,10 @@ type Http =
     /// Defines how long the client waits for a response before the request fails (<see cref="HttpClient.Timeout"/>).
     /// The default value (if not set): 1 minute. Use <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> to disable it.
     /// </param>
+    /// <param name="allowAutoRedirect">
+    /// Defines whether the client follows redirect responses (3xx with a Location header). The default value: true.
+    /// Set it to false to get the redirect response itself, or to remove the small cost of the redirect handler.
+    /// </param>
     /// <returns>A configured <see cref="HttpClient"/> instance.</returns>
     /// <remarks>
     /// The internal <see cref="SocketsHttpHandler"/> is configured with:
@@ -89,7 +93,8 @@ type Http =
                                       [<Optional;DefaultParameterValue("2.0")>] httpVersion: string,
                                       [<Optional;DefaultParameterValue(HttpVersionPolicy.RequestVersionOrLower)>] versionPolicy: HttpVersionPolicy,
                                       [<Optional;DefaultParameterValue(DecompressionMethods.None)>] automaticDecompression: DecompressionMethods,
-                                      [<Optional>] requestTimeout: Nullable<TimeSpan>) =
+                                      [<Optional>] requestTimeout: Nullable<TimeSpan>,
+                                      [<Optional;DefaultParameterValue(true)>] allowAutoRedirect: bool) =
 
         let lifetime =
             if pooledConnectionLifetime.HasValue then pooledConnectionLifetime.Value
@@ -105,7 +110,7 @@ type Http =
 
         // one handler at most in front of SocketsHttpHandler: it sets the version and decompresses (see ClientHandler)
         let handler =
-            HttpImpl.createSocketsHandler maxConnectionsPerServer lifetime dnsSelection
+            HttpImpl.createSocketsHandler maxConnectionsPerServer lifetime dnsSelection allowAutoRedirect
             |> HttpImpl.withClientHandler version versionPolicy automaticDecompression
 
         let client = new HttpClient(handler)
@@ -127,9 +132,19 @@ type Http =
     /// <returns>A new <see cref="HttpRequestMessage"/>.</returns>
     static member createRequest (method: string) (url: string) =
         new HttpRequestMessage(
-            method = HttpMethod(method),
+            method = HttpImpl.parseMethod method,
             requestUri = Uri(url, UriKind.RelativeOrAbsolute)
         )
+
+    /// <summary>
+    /// Creates an HTTP request with the specified method and URI.
+    /// Create the <see cref="Uri"/> once and reuse it for every request: this saves parsing the URL on each request.
+    /// </summary>
+    /// <param name="method">The HTTP method (e.g., "GET", "POST").</param>
+    /// <param name="uri">The request URI.</param>
+    /// <returns>A new <see cref="HttpRequestMessage"/>.</returns>
+    static member createRequestWithUri (method: string) (uri: Uri) =
+        new HttpRequestMessage(method = HttpImpl.parseMethod method, requestUri = uri)
 
     /// <summary>
     /// Adds a custom HTTP header to the request.
