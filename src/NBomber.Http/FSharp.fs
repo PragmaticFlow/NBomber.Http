@@ -5,7 +5,6 @@ open System.Net
 open System.Net.Http
 open System.Net.Http.Json
 open System.Runtime.InteropServices
-open System.Text
 open System.Text.Json
 open NBomber.FSharp
 open NBomber.Http
@@ -178,9 +177,11 @@ type Http =
 
     /// Populates request body by serializing data record to JSON format.
     /// Also, it adds HTTP header: "Content-Type: application/json".
-    static member withJsonBody2 (data: 'T) (options: JsonSerializerOptions) (req: HttpRequestMessage) =
-        let json = JsonSerializer.Serialize(data, options)
-        req.Content <- new StringContent(json, Encoding.UTF8, "application/json")
+    static member withJsonBody2 (data: 'T) (options: JsonSerializerOptions) (req: HttpRequestMessage) =        
+        let bytes = JsonSerializer.SerializeToUtf8Bytes(data, options)
+        let content = new ByteArrayContent(bytes)        
+        content.Headers.ContentType <- Headers.MediaTypeHeaderValue("application/json", CharSet = "utf-8")
+        req.Content <- content
         req
 
     /// <summary>

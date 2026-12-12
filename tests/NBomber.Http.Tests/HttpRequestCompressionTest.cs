@@ -75,7 +75,7 @@ public class HttpRequestCompressionTest
             .WithCompression(RequestCompression.None);
 
         Assert.Same(content, request.Content);
-        Assert.Empty(request.Content.Headers.ContentEncoding);
+        Assert.Empty(request.Content!.Headers.ContentEncoding);
     }
 
     [Fact]
