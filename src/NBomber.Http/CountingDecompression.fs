@@ -12,8 +12,20 @@ module internal NBomber.Http.CountingDecompression
 
 open System
 open System.IO
+open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
+
+/// Compares header names and encoding tokens, which are case-insensitive.
+let equalsIgnoreCase (a: string) (b: string) =
+    String.Equals(a, b, StringComparison.OrdinalIgnoreCase)
+
+/// Copies the content headers of <paramref name="source"/> to <paramref name="target"/> as they are,
+/// except the headers for which <paramref name="skip"/> returns true.
+let inline copyContentHeaders (source: HttpContent) (target: HttpContent) ([<InlineIfLambda>] skip: string -> bool) =
+    for h in source.Headers do
+        if not (skip h.Key) then
+            target.Headers.TryAddWithoutValidation(h.Key, h.Value) |> ignore
 
 /// A read-only pass-through stream that owns the inner stream and counts the bytes read from it, in <see cref="BytesRead"/>.
 /// It is read by one reader at a time (the typed send, or the decompressor of one response), so the counter is a plain field.
@@ -68,7 +80,6 @@ type CountingReadStream(inner: Stream) =
 
 open System.IO.Compression
 open System.Net
-open System.Net.Http
 open NBomber.Http.Constants
 
 [<Literal>]
@@ -93,9 +104,6 @@ type CountingDecompressedContent private (original: HttpContent, encoding: strin
 
     // the stream that reads the compressed body: null until the body is read
     let mutable counting: CountingReadStream = null
-
-    let isHeader (expected: string) (name: string) =
-        String.Equals(name, expected, StringComparison.OrdinalIgnoreCase)
 
     let decode (compressed: Stream) : Stream =
         counting <- new CountingReadStream(compressed)
@@ -127,9 +135,8 @@ type CountingDecompressedContent private (original: HttpContent, encoding: strin
 
     /// Copies the received headers, except Content-Length and the decoded (last) Content-Encoding value.
     member private this.CopyHeaders() =
-        for h in original.Headers do
-            if not (isHeader ContentLengthHeader h.Key || isHeader ContentEncodingHeader h.Key) then
-                this.Headers.TryAddWithoutValidation(h.Key, h.Value) |> ignore
+        copyContentHeaders original this (fun name ->
+            equalsIgnoreCase name ContentLengthHeader || equalsIgnoreCase name ContentEncodingHeader)
 
         let encodings = original.Headers.ContentEncoding |> Seq.toArray
         if encodings.Length > 1 then
@@ -158,12 +165,8 @@ type CountingDecompressedContent private (original: HttpContent, encoding: strin
         use decoded = openDecoded ct
         decoded.CopyTo(stream)
 
-    override this.SerializeToStreamAsync(stream, _context) =
-        let copying = openDecodedAsync CancellationToken.None
-        task {
-            use! decoded = copying
-            do! decoded.CopyToAsync(stream)
-        }
+    override this.SerializeToStreamAsync(stream, context) =
+        this.SerializeToStreamAsync(stream, context, CancellationToken.None)
 
     override this.SerializeToStreamAsync(stream, _context, ct) =
         let copying = openDecodedAsync ct
@@ -215,9 +218,6 @@ type ClientHandler(innerHandler: HttpMessageHandler, version: Version, versionPo
     // created once and shared by all requests, like .NET does (the values are immutable)
     let acceptEncodingValues = enabledEncodings |> Array.map(fun e -> Headers.StringWithQualityHeaderValue e)
 
-    let isEncoding (expected: string) (value: string) =
-        String.Equals(value, expected, StringComparison.OrdinalIgnoreCase)
-
     /// Marks a request whose version was set with <c>withVersion</c>.
     static member val ExplicitVersionKey = HttpRequestOptionsKey<bool>("NBomber.Http.ExplicitVersion")
 
@@ -241,7 +241,7 @@ type ClientHandler(innerHandler: HttpMessageHandler, version: Version, versionPo
             for value in acceptEncodingValues do
                 let mutable found = false
                 for v in acceptEncoding do
-                    if isEncoding value.Value v.Value then found <- true
+                    if equalsIgnoreCase v.Value value.Value then found <- true
                 if not found then
                     acceptEncoding.Add(value)
 
@@ -255,8 +255,8 @@ type ClientHandler(innerHandler: HttpMessageHandler, version: Version, versionPo
 
                 // only the last encoding is decoded, like .NET does
                 let decoded =
-                    if gzipEnabled && isEncoding Gzip last then Gzip
-                    elif brotliEnabled && isEncoding Brotli last then Brotli
+                    if gzipEnabled && equalsIgnoreCase last Gzip then Gzip
+                    elif brotliEnabled && equalsIgnoreCase last Brotli then Brotli
                     else null
 
                 if not (isNull decoded) then

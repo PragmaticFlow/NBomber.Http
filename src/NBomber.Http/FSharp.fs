@@ -210,8 +210,9 @@ type Http =
         req
 
     static member sendWithArgs (client: HttpClient) (clientArgs: HttpClientArgs) (request: HttpRequestMessage) = backgroundTask {
-        if clientArgs.Logger.IsSome then
-            do! HttpImpl.tryLogRequest(clientArgs, request)
+        match clientArgs.Logger with
+        | Some logger -> do! HttpImpl.logRequest logger clientArgs.TraceId request
+        | None -> ()
 
         // a body without a known length is sent without Content-Length (chunked on HTTP/1.1),
         // so it has to be counted while it's written
@@ -219,20 +220,19 @@ type Http =
 
         let! response = client.SendAsync(request, clientArgs.HttpCompletion, clientArgs.CancellationToken)
 
-        if clientArgs.Logger.IsSome then
-            do! HttpImpl.tryLogResponse(clientArgs, response)
+        match clientArgs.Logger with
+        | Some logger -> do! HttpImpl.logResponse logger clientArgs.TraceId response
+        | None -> ()
 
         let reqSize = HttpImpl.calcRequestSize request
+        HttpImpl.restoreRequestBody request originalContent
 
         // a decompressed body has no Content-Length, so its length can only come from the buffered content
         let buffered = clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead
-        let! respBodySize = HttpImpl.tryGetResponseBodyLength response buffered
-        let respSize = HttpImpl.calcResponseSizeWithBody (ValueOption.defaultValue 0L respBodySize) response
+        let! respSize = HttpImpl.calcResponseSize buffered response
 
         let dataSize = reqSize + respSize
         let statusCode = HttpImpl.statusCodeToString response.StatusCode
-
-        HttpImpl.restoreRequestBody request originalContent
 
         return
             if response.IsSuccessStatusCode then Response.ok(statusCode = statusCode, sizeBytes = dataSize, payload = response)
@@ -253,30 +253,33 @@ type Http =
     /// - Non-2xx: failed, and the body is not deserialized.
     /// </remarks>
     static member sendTypedWithArgs<'T> (client: HttpClient) (clientArgs: HttpClientArgs) (request: HttpRequestMessage) = backgroundTask {
-        if clientArgs.Logger.IsSome then
-            do! HttpImpl.tryLogRequest(clientArgs, request)
+        match clientArgs.Logger with
+        | Some logger -> do! HttpImpl.logRequest logger clientArgs.TraceId request
+        | None -> ()
 
         // a body without a known length is sent without Content-Length (chunked on HTTP/1.1),
         // so it has to be counted while it's written
         let originalContent = HttpImpl.tryTrackRequestBody request
 
-        // the send completes after the headers: the body is read below (see HttpImpl.readTypedBody)
+        // the send always completes after the headers, whatever clientArgs.HttpCompletion is:
+        // the body is read below (see HttpImpl.readTypedBody), which emulates ResponseContentRead by buffering
         let! response = client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, clientArgs.CancellationToken)
 
         let reqSize = HttpImpl.calcRequestSize request
         HttpImpl.restoreRequestBody request originalContent
 
-        // a successful body is deserialized; other bodies are buffered if the caller asked for ResponseContentRead,
-        // and a traced body always is, because the logger reads it as a string
-        let deserialize = HttpImpl.hasTypedBody response
-        let buffer = clientArgs.Logger.IsSome || (not deserialize && clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead)
+        // a successful body is deserialized; other bodies are buffered (LoadIntoBufferAsync) if
+        // clientArgs.HttpCompletion is ResponseContentRead, and a traced body always is, because the logger reads it as a string
+        let shouldDeserialize = HttpImpl.hasTypedBody response
+        let shouldBuffer = clientArgs.Logger.IsSome || (not shouldDeserialize && clientArgs.HttpCompletion = HttpCompletionOption.ResponseContentRead)
         let jsonOptions = clientArgs.JsonSerializerOptions |> Option.defaultValue Http.GlobalJsonSerializerOptions
 
         let! struct (value, jsonError, bytesRead, bodySize) =
-            HttpImpl.readTypedBody<'T> client response jsonOptions buffer deserialize clientArgs.CancellationToken
+            HttpImpl.readTypedBody<'T> client response jsonOptions shouldBuffer shouldDeserialize clientArgs.CancellationToken
 
-        if clientArgs.Logger.IsSome then
-            do! HttpImpl.tryLogResponse(clientArgs, response)
+        match clientArgs.Logger with
+        | Some logger -> do! HttpImpl.logResponse logger clientArgs.TraceId response
+        | None -> ()
 
         let statusCode = HttpImpl.statusCodeToString response.StatusCode
         let dataSize = reqSize + HttpImpl.calcResponseSizeWithBody bodySize response

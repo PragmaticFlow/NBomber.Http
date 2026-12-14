@@ -292,13 +292,11 @@ type HttpExt =
                                [<Optional;DefaultParameterValue(null:JsonSerializerOptions)>] options: JsonSerializerOptions,
                                [<Optional;DefaultParameterValue(RequestCompression.None)>] compression: RequestCompression) =
 
-        let req =
-            if isNull options then
-                req |> NBomber.Http.FSharp.Http.withJsonBody data
-            else
-                req |> NBomber.Http.FSharp.Http.withJsonBody2 data options
+        let options = if isNull options then Http.GlobalJsonSerializerOptions else options
 
-        req |> NBomber.Http.FSharp.Http.withCompression compression
+        req
+        |> NBomber.Http.FSharp.Http.withJsonBody2 data options
+        |> NBomber.Http.FSharp.Http.withCompression compression
 
     /// <summary>
     /// Compresses the request body with gzip or Brotli and adds the <c>Content-Encoding</c> header.

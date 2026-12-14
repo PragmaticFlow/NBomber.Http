@@ -38,7 +38,18 @@ type HttpClientArgs = {
     TraceId: string
 }
 with
-    static member private build(cancellationToken, httpCompletion, jsonOptions: JsonSerializerOptions, logger: ILogger, traceId: string) = {
+    /// <summary>Creates client arguments.</summary>
+    /// <param name="cancellationToken">The token that cancels the request.</param>
+    /// <param name="httpCompletion">Defines when the request completes: after the full response is read (<c>ResponseContentRead</c>, the default) or after the headers are read (<c>ResponseHeadersRead</c>).</param>
+    /// <param name="jsonOptions">The JSON serializer options. If null, <c>Http.GlobalJsonSerializerOptions</c> is used.</param>
+    /// <param name="logger">The logger for HTTP tracing. If null, tracing is disabled.</param>
+    /// <param name="traceId">The trace id to write to the logs. If null, a new id is generated.</param>
+    [<CompiledName("Create")>]
+    static member create(cancellationToken: CancellationToken,
+                         [<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion: HttpCompletionOption,
+                         [<Optional;DefaultParameterValue(null:JsonSerializerOptions)>] jsonOptions: JsonSerializerOptions,
+                         [<Optional;DefaultParameterValue(null:ILogger)>] logger: ILogger,
+                         [<Optional;DefaultParameterValue(null:string)>] traceId: string) = {
         HttpCompletion = httpCompletion
         CancellationToken = cancellationToken
         JsonSerializerOptions = jsonOptions |> Option.ofObj
@@ -49,30 +60,15 @@ with
             else Guid.NewGuid().ToString("N")
     }
 
-    /// <summary>Creates client arguments.</summary>
-    /// <param name="cancellationToken">The token that cancels the request.</param>
-    /// <param name="httpCompletion">Defines when the request completes: after the full response is read (<c>ResponseContentRead</c>, the default) or after the headers are read (<c>ResponseHeadersRead</c>).</param>
-    /// <param name="jsonOptions">The JSON serializer options. If null, <c>Http.GlobalJsonSerializerOptions</c> is used.</param>
-    /// <param name="logger">The logger for HTTP tracing. If null, tracing is disabled.</param>
-    /// <param name="traceId">The trace id to write to the logs. If null, a new id is generated.</param>
-    [<CompiledName("Create")>]
-    static member create(cancellationToken: CancellationToken,
-                         [<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion,
-                         [<Optional;DefaultParameterValue(null:JsonSerializerOptions)>] jsonOptions: JsonSerializerOptions,
-                         [<Optional;DefaultParameterValue(null:ILogger)>] logger: ILogger,
-                         [<Optional;DefaultParameterValue(null:string)>] traceId: string) =
-
-        HttpClientArgs.build(cancellationToken, httpCompletion, jsonOptions, logger, traceId)
-
     /// <summary>Creates client arguments with <c>CancellationToken.None</c>.</summary>
     /// <param name="httpCompletion">Defines when the request completes: after the full response is read (<c>ResponseContentRead</c>, the default) or after the headers are read (<c>ResponseHeadersRead</c>).</param>
     /// <param name="jsonOptions">The JSON serializer options. If null, <c>Http.GlobalJsonSerializerOptions</c> is used.</param>
     /// <param name="logger">The logger for HTTP tracing. If null, tracing is disabled.</param>
     /// <param name="traceId">The trace id to write to the logs. If null, a new id is generated.</param>
     [<CompiledName("Create")>]
-    static member create([<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion,
+    static member create([<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion: HttpCompletionOption,
                          [<Optional;DefaultParameterValue(null:JsonSerializerOptions)>] jsonOptions: JsonSerializerOptions,
                          [<Optional;DefaultParameterValue(null:ILogger)>] logger: ILogger,
                          [<Optional;DefaultParameterValue(null:string)>] traceId: string) =
 
-        HttpClientArgs.build(CancellationToken.None, httpCompletion, jsonOptions, logger, traceId)
+        HttpClientArgs.create(CancellationToken.None, httpCompletion, jsonOptions, logger, traceId)

@@ -11,7 +11,9 @@ open System.Text.Json
 open System.Threading
 open System.Threading.Tasks
 open IcedTasks
+open Serilog
 open NBomber.Http.Constants
+open NBomber.Http.CountingDecompression
 
 let mutable globalJsonSerializerOptions = JsonSerializerOptions.Web
 
@@ -47,8 +49,7 @@ let createSocketsHandler (maxConnectionsPerServer: int) (pooledConnectionLifetim
 /// (<paramref name="version"/> is not null) or enables a supported decompression method (gzip or br).
 /// Otherwise returns the handler unchanged, so a request goes through no extra layer.
 let withClientHandler (version: Version) (versionPolicy: HttpVersionPolicy) (methods: DecompressionMethods) (inner: HttpMessageHandler) =
-    let methods = methods &&& CountingDecompression.supportedMethods
-    if isNull version && methods = DecompressionMethods.None then inner
+    if isNull version && (methods &&& supportedMethods) = DecompressionMethods.None then inner
     else new CountingDecompression.ClientHandler(inner, version, versionPolicy, methods)
 #endif
 
@@ -83,13 +84,12 @@ let private headerSize (name: string) (valuesSize: int) (count: int) =
     let lineSize = Encoding.UTF8.GetByteCount(name) + HeaderSeparatorLength + CrlfLength
 
     // Set-Cookie can't be joined with ", " (a cookie can contain a comma), so each value is a separate line
-    if String.Equals(name, "Set-Cookie", StringComparison.OrdinalIgnoreCase) then
+    if equalsIgnoreCase name "Set-Cookie" then
         count * lineSize + valuesSize
     else
         // User-Agent and Server values (products) are separated by a space, other values by ", "
         let separatorSize =
-            if String.Equals(name, "User-Agent", StringComparison.OrdinalIgnoreCase)
-               || String.Equals(name, "Server", StringComparison.OrdinalIgnoreCase) then SpaceLength
+            if equalsIgnoreCase name "User-Agent" || equalsIgnoreCase name "Server" then SpaceLength
             else HeaderValueSeparatorLength
 
         lineSize + valuesSize + (max 0 (count - 1)) * separatorSize
@@ -193,8 +193,7 @@ type internal CountingContent(inner: HttpContent) =
 
     /// Copies the content headers, so the wrapper is measured and sent exactly like the inner content.
     member this.CopyHeadersFrom(source: HttpContent) =
-        for h in source.Headers do
-            this.Headers.TryAddWithoutValidation(h.Key, h.Value) |> ignore
+        copyContentHeaders source this (fun _ -> false)
 
     override this.TryComputeLength(length: byref<int64>) =
         length <- 0L
@@ -227,16 +226,20 @@ let restoreRequestBody (request: HttpRequestMessage) (original: HttpContent vopt
     | ValueSome content -> request.Content <- content
     | ValueNone -> ()
 
+/// The Content-Encoding token of the compression and a function that creates its compressor over an output stream.
+/// It also rejects an unknown enum value before the body is read.
+let private requestCompressor (compression: RequestCompression) : struct (string * (Stream -> Stream)) =
+    match compression with
+    | RequestCompression.GZip   -> "gzip", fun output -> new GZipStream(output, CompressionLevel.Optimal, leaveOpen = true)
+    | RequestCompression.Brotli -> "br", fun output -> new BrotliStream(output, CompressionLevel.Optimal, leaveOpen = true)
+    | _ -> raise (ArgumentOutOfRangeException(nameof compression, compression, "Unsupported request compression."))
+
 /// Compresses the body into a new array. The builder functions are synchronous, so the copy is waited for:
 /// for in-memory content (StringContent, ByteArrayContent) it completes synchronously. The sync CopyTo is not used:
 /// it throws for a custom HttpContent that does not override SerializeToStream.
-let private compressBytes (compression: RequestCompression) (content: HttpContent) =
+let private compressBytes (createCompressor: Stream -> Stream) (content: HttpContent) =
     use output = new MemoryStream()
-    let compressor: Stream =
-        match compression with
-        | RequestCompression.GZip   -> new GZipStream(output, CompressionLevel.Optimal, leaveOpen = true)
-        | RequestCompression.Brotli -> new BrotliStream(output, CompressionLevel.Optimal, leaveOpen = true)
-        | _ -> raise (ArgumentOutOfRangeException(nameof compression, compression, "Unsupported request compression."))
+    let compressor = createCompressor output
 
     // disposing the compressor writes the end of the compressed data
     try content.CopyToAsync(compressor).GetAwaiter().GetResult()
@@ -248,24 +251,14 @@ let private compressBytes (compression: RequestCompression) (content: HttpConten
 /// The body is compressed once, so it has a known length: it is sent with an exact Content-Length (not chunked),
 /// and <see cref="calcRequestSize"/> counts the compressed bytes. Does nothing if there is no body or the compression is None.
 let compressRequestBody (compression: RequestCompression) (request: HttpRequestMessage) =
-
-    /// The Content-Encoding token of the compression. It also rejects an unknown enum value before the body is read.
-    let encodingToken (compression: RequestCompression) =
-        match compression with
-        | RequestCompression.GZip    -> "gzip"
-        | RequestCompression.Brotli  -> "br"
-        | _ -> raise (ArgumentOutOfRangeException(nameof compression, compression, "Unsupported request compression."))
-
     let content = request.Content
 
     if not (isNull content) && compression <> RequestCompression.None then
-        let token = encodingToken compression
-        let compressed = new ByteArrayContent(compressBytes compression content)
+        let struct (token, createCompressor) = requestCompressor compression
+        let compressed = new ByteArrayContent(compressBytes createCompressor content)
 
         // Content-Length is not copied: ByteArrayContent sets the length of the compressed bytes
-        for h in content.Headers do
-            if not (String.Equals(h.Key, ContentLengthHeader, StringComparison.OrdinalIgnoreCase)) then
-                compressed.Headers.TryAddWithoutValidation(h.Key, h.Value) |> ignore
+        copyContentHeaders content compressed (fun name -> equalsIgnoreCase name ContentLengthHeader)
 
         // appended after an existing encoding: the encodings are listed in the order they were applied
         compressed.Headers.ContentEncoding.Add(token)
@@ -322,9 +315,18 @@ let calcRequestSize (request: HttpRequestMessage) =
 let private receivedContent (content: HttpContent) =
     match content with
 #if NET8_0_OR_GREATER
-    | :? CountingDecompression.CountingDecompressedContent as c -> c.Original
+    | :? CountingDecompressedContent as c -> c.Original
 #endif
     | _ -> content
+
+/// The compressed bytes read for a body decompressed by ClientHandler, or ValueNone for any other body.
+/// Use it for a body without Content-Length that was read to the end: these are the body bytes received.
+let private tryGetCompressedBytesRead (content: HttpContent) =
+    match content with
+#if NET8_0_OR_GREATER
+    | :? CountingDecompressedContent as c -> ValueSome c.CompressedBytesRead
+#endif
+    | _ -> ValueNone
 
 /// The length of a buffered body, read from its content stream. Call it only for a buffered body:
 /// reading the stream of an unbuffered body consumes it.
@@ -372,21 +374,16 @@ let tryGetResponseBodyLength (response: HttpResponseMessage) (buffered: bool) = 
     if not (responseCanHaveBody response) then
         return ValueSome 0L
     else
-        match response.Content with
-#if NET8_0_OR_GREATER
-        | :? CountingDecompression.CountingDecompressedContent as c ->
-            match tryGetBodyLength c.Original with
+        let content = response.Content
+        match tryGetBodyLength (receivedContent content) with
+        | ValueSome length -> return ValueSome length
+        | ValueNone when not buffered -> return ValueNone
+        | ValueNone ->
+            // the whole body was read before SendAsync returned: for a decompressed body every compressed byte
+            // was counted, other bodies are measured from the buffered stream
+            match tryGetCompressedBytesRead content with
             | ValueSome length -> return ValueSome length
-            | ValueNone ->
-                // HttpClient buffered the body before SendAsync returned, so every compressed byte was counted
-                return if buffered then ValueSome c.CompressedBytesRead else ValueNone
-#endif
-        | content ->
-            match tryGetBodyLength content with
-            | ValueSome length -> return ValueSome length
-            | ValueNone ->
-                if not buffered then return ValueNone
-                else return! tryGetBufferedLength content
+            | ValueNone -> return! tryGetBufferedLength content
 }
 
 /// Calculates the response size from an already resolved body length (see <see cref="tryGetResponseBodyLength"/>).
@@ -402,12 +399,14 @@ let calcResponseSize (buffered: bool) (response: HttpResponseMessage) = valueTas
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Typed send: the request is sent with ResponseHeadersRead, then readTypedBody reads the body.
+// Typed send: the request is always sent with ResponseHeadersRead, whatever clientArgs.HttpCompletion is,
+// then readTypedBody reads the body.
 //
 // A successful JSON body is read through a counting stream directly into the deserializer, which reads it in pooled
 // chunks: the body is never copied into one large buffer, and its size is still counted. Other bodies (non-2xx, 204,
-// an empty body) are not deserialized; they are buffered when the caller asked for ResponseContentRead, as HttpClient
-// would do, so they stay readable. A traced body is always buffered: the logger reads it as a string.
+// an empty body) are not deserialized; they are buffered (LoadIntoBufferAsync) when clientArgs.HttpCompletion is
+// ResponseContentRead, as HttpClient would do with that option, so they stay readable.
+// A traced body is always buffered: the logger reads it as a string.
 // ---------------------------------------------------------------------------------------------------------------
 
 /// Returns true when the typed send deserializes the body: a 2xx response that can have a body (not 204),
@@ -450,12 +449,7 @@ let private nonUtf8Charset (content: HttpContent) =
 let private readBodyLength (content: HttpContent) (bytesRead: int64) =
     match tryGetBodyLength (receivedContent content) with
     | ValueSome length -> length
-    | ValueNone ->
-        match content with
-#if NET8_0_OR_GREATER
-        | :? CountingDecompression.CountingDecompressedContent as c -> c.CompressedBytesRead
-#endif
-        | _ -> bytesRead
+    | ValueNone -> tryGetCompressedBytesRead content |> ValueOption.defaultValue bytesRead
 
 /// HttpClient.Timeout covers only the headers of a request sent with ResponseHeadersRead.
 /// The typed send reads the body itself, so it applies the timeout to the body as well, as ResponseContentRead does.
@@ -477,16 +471,16 @@ let private timeoutException (client: HttpClient) : exn =
                           TimeoutException())
 
 /// Reads the body of a response sent with ResponseHeadersRead, with the client's timeout:
-/// - <paramref name="buffer"/>: first reads the whole body into memory, as ResponseContentRead does, so it stays readable;
-/// - <paramref name="deserialize"/>: deserializes the body to 'T through a counting stream (see hasTypedBody).
+/// - <paramref name="shouldBuffer"/>: first reads the whole body into memory, as ResponseContentRead does, so it stays readable;
+/// - <paramref name="shouldDeserialize"/>: deserializes the body to 'T through a counting stream (see hasTypedBody).
 ///   After a JSON error, the rest of the body is read, so the whole body is counted and the connection can be reused.
 ///
 /// Returns the value (the default if not deserialized), the JSON error (null if none), the number of body bytes
 /// deserialized (decompressed) and the body size as it was received.
 /// On any other error the response is disposed, so its connection is released.
 let readTypedBody<'T> (client: HttpClient) (response: HttpResponseMessage) (options: JsonSerializerOptions)
-                      (buffer: bool) (deserialize: bool) (ct: CancellationToken) = task {
-    if not buffer && not deserialize then
+                      (shouldBuffer: bool) (shouldDeserialize: bool) (ct: CancellationToken) = task {
+    if not shouldBuffer && not shouldDeserialize then
         // the body is left unread: its size is known only from Content-Length
         let! bodySize = tryGetResponseBodyLength response false
         return struct (Unchecked.defaultof<'T>, (null: JsonException), 0L, ValueOption.defaultValue 0L bodySize)
@@ -496,7 +490,7 @@ let readTypedBody<'T> (client: HttpClient) (response: HttpResponseMessage) (opti
         let content = response.Content
         try
             try
-                if buffer then
+                if shouldBuffer then
 #if NET9_0_OR_GREATER
                     do! content.LoadIntoBufferAsync cancelToken
 #else
@@ -504,7 +498,7 @@ let readTypedBody<'T> (client: HttpClient) (response: HttpResponseMessage) (opti
                     do! content.LoadIntoBufferAsync()
 #endif
 
-                if not deserialize then
+                if not shouldDeserialize then
                     let! bodySize = tryGetResponseBodyLength response true
                     return struct (Unchecked.defaultof<'T>, null, 0L, ValueOption.defaultValue 0L bodySize)
                 else
@@ -513,7 +507,7 @@ let readTypedBody<'T> (client: HttpClient) (response: HttpResponseMessage) (opti
 #else
                     let! stream = content.ReadAsStreamAsync()
 #endif
-                    use counting = new CountingDecompression.CountingReadStream(stream)
+                    use counting = new CountingReadStream(stream)
                     let charset = nonUtf8Charset content
 
                     // caught in this state machine: a nested task for the try/with would allocate one more per request
@@ -552,24 +546,18 @@ let private formatHeaders (headers: HttpHeaders) =
 let private readAsString (content: HttpContent) =
     if isNull content then Task.FromResult "" else content.ReadAsStringAsync()
 
-let tryLogRequest (clientArgs: HttpClientArgs, request: HttpRequestMessage) = backgroundTask {
-    match clientArgs.Logger with
-    | Some logger ->
-        try
-            let! content = readAsString request.Content
-            logger.Debug("HTTP Request:\n TraceId: {TraceId}\n Method: {Method}\n RequestUri: {RequestUri}\n HttpVersion: {HttpVersion}\n Headers: {Headers}\n Content: {Content}\n",
-                         clientArgs.TraceId, request.Method, request.RequestUri, request.Version, formatHeaders request.Headers, content)
-        with ex -> logger.Fatal(ex.ToString())
-    | None -> ()
+let logRequest (logger: ILogger) (traceId: string) (request: HttpRequestMessage) = backgroundTask {
+    try
+        let! content = readAsString request.Content
+        logger.Debug("HTTP Request:\n TraceId: {TraceId}\n Method: {Method}\n RequestUri: {RequestUri}\n HttpVersion: {HttpVersion}\n Headers: {Headers}\n Content: {Content}\n",
+                     traceId, request.Method, request.RequestUri, request.Version, formatHeaders request.Headers, content)
+    with ex -> logger.Fatal(ex.ToString())
 }
 
-let tryLogResponse (clientArgs: HttpClientArgs, response: HttpResponseMessage) = backgroundTask {
-    match clientArgs.Logger with
-    | Some logger ->
-        try
-            let! content = readAsString response.Content
-            logger.Debug("HTTP Response:\n TraceId: {TraceId}\n HttpVersion: {HttpVersion}\n StatusCode: {StatusCode}\n ReasonPhrase: {ReasonPhrase}\n Headers: {Headers}\n Content: {Content}\n",
-                         clientArgs.TraceId, response.Version, response.StatusCode, response.ReasonPhrase, formatHeaders response.Headers, content)
-        with ex -> logger.Fatal(ex.ToString())
-    | None -> ()
+let logResponse (logger: ILogger) (traceId: string) (response: HttpResponseMessage) = backgroundTask {
+    try
+        let! content = readAsString response.Content
+        logger.Debug("HTTP Response:\n TraceId: {TraceId}\n HttpVersion: {HttpVersion}\n StatusCode: {StatusCode}\n ReasonPhrase: {ReasonPhrase}\n Headers: {Headers}\n Content: {Content}\n",
+                     traceId, response.Version, response.StatusCode, response.ReasonPhrase, formatHeaders response.Headers, content)
+    with ex -> logger.Fatal(ex.ToString())
 }
