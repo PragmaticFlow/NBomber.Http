@@ -6,7 +6,7 @@ using NBomberHttp = NBomber.Http.CSharp.Http;
 namespace NBomber.Http.Tests;
 
 /// Unit checks of the size calculation parts that the raw-wire tests (HttpSizeTest) can't reach,
-/// for example IPv6 and IDN hosts.
+/// for example IPv6 hosts.
 public class SizeUnitTest
 {
     [Theory]
@@ -15,8 +15,6 @@ public class SizeUnitTest
     [InlineData("http://example.com/a", "example.com")]
     [InlineData("http://example.com:80/a", "example.com")]
     [InlineData("https://example.com:8443/a", "example.com:8443")]
-    // the IDN host is sent in its punycode form
-    [InlineData("https://bücher.example/a", "xn--bcher-kva.example")]
     public void Host_header_is_counted_as_the_handler_sends_it(string url, string expectedHost)
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, url);

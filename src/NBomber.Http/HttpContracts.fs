@@ -26,8 +26,8 @@ type HttpResponse<'T> = {
 }
 
 /// <summary>
-/// Additional arguments for sending HTTP requests: CancellationToken, HttpCompletionOption, JSON serializer options and tracing.
-/// The type is an immutable struct. Create it with <c>HttpClientArgs.Create</c>.
+/// Additional arguments for sending HTTP requests: cancellation token, completion option, JSON options and tracing.
+/// Create it with <c>HttpClientArgs.Create</c>.
 /// </summary>
 [<Struct; IsReadOnly>]
 type HttpClientArgs = {
@@ -50,11 +50,11 @@ with
     }
 
     /// <summary>Creates client arguments.</summary>
-    /// <param name="cancellationToken">The token that cancels the request (and reading the response body for typed requests).</param>
-    /// <param name="httpCompletion">Defines when the operation completes. The default value: <c>ResponseContentRead</c>.</param>
+    /// <param name="cancellationToken">The token that cancels the request.</param>
+    /// <param name="httpCompletion">Defines when the request completes: after the full response is read (<c>ResponseContentRead</c>, the default) or after the headers are read (<c>ResponseHeadersRead</c>).</param>
     /// <param name="jsonOptions">The JSON serializer options. If null, <c>Http.GlobalJsonSerializerOptions</c> is used.</param>
     /// <param name="logger">The logger for HTTP tracing. If null, tracing is disabled.</param>
-    /// <param name="traceId">The trace id that is written to the logs. If null and <c>logger</c> is set, a new GUID is used.</param>
+    /// <param name="traceId">The trace id to write to the logs. If null, a new id is generated.</param>
     [<CompiledName("Create")>]
     static member create(cancellationToken: CancellationToken,
                          [<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion,
@@ -65,10 +65,10 @@ with
         HttpClientArgs.build(cancellationToken, httpCompletion, jsonOptions, logger, traceId)
 
     /// <summary>Creates client arguments with <c>CancellationToken.None</c>.</summary>
-    /// <param name="httpCompletion">Defines when the operation completes. The default value: <c>ResponseContentRead</c>.</param>
+    /// <param name="httpCompletion">Defines when the request completes: after the full response is read (<c>ResponseContentRead</c>, the default) or after the headers are read (<c>ResponseHeadersRead</c>).</param>
     /// <param name="jsonOptions">The JSON serializer options. If null, <c>Http.GlobalJsonSerializerOptions</c> is used.</param>
     /// <param name="logger">The logger for HTTP tracing. If null, tracing is disabled.</param>
-    /// <param name="traceId">The trace id that is written to the logs. If null and <c>logger</c> is set, a new GUID is used.</param>
+    /// <param name="traceId">The trace id to write to the logs. If null, a new id is generated.</param>
     [<CompiledName("Create")>]
     static member create([<Optional;DefaultParameterValue(HttpCompletionOption.ResponseContentRead)>] httpCompletion,
                          [<Optional;DefaultParameterValue(null:JsonSerializerOptions)>] jsonOptions: JsonSerializerOptions,

@@ -81,7 +81,7 @@ public class TypedStreamingTest
     }
 
     [Fact]
-    public async Task Non_utf8_charset_is_deserialized_on_the_buffered_path()
+    public async Task Non_utf8_charset_is_decoded_and_counted()
     {
         // "é" is one byte (0xE9) in iso-8859-1: a UTF-8 reader would fail on it
         const string json = """{"id":7,"name":"andré"}""";

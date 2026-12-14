@@ -2,7 +2,6 @@
 
 open System
 open System.Collections.Generic
-open System.Data
 open System.Diagnostics.Tracing
 open System.Threading.Tasks
 
@@ -23,58 +22,19 @@ type private HttpMetricsGrabber(gauges: Dictionary<string,IGauge>) =
             base.EnableEvents(eventSource, EventLevel.LogAlways, EventKeywords.All, args)
 
     override this.OnEventWritten(eventData) =
-
-        if eventData.Payload <> null
-           && eventData.Payload.Count <> 0
-           && eventData.Payload[0] :? IDictionary<string,obj> then
-
-            let data = eventData.Payload[0] :?> IDictionary<string,obj>
-            match data.TryGetValue "Name" with
-            | true, name when name = HTTP1_CONNECTIONS_CURRENT_TOTAL ->
-
-                let value = data["Max"] :?> float
-                match gauges.TryGetValue HTTP1_CONNECTIONS_CURRENT_TOTAL with
-                | true, gauge -> gauge.Set value
-                | false, _    -> ()
-
-            | true, name when name = HTTP2_CONNECTIONS_CURRENT_TOTAL ->
-
-                let value = data["Max"] :?> float
-                match gauges.TryGetValue HTTP2_CONNECTIONS_CURRENT_TOTAL with
-                | true, gauge -> gauge.Set value
-                | false, _    -> ()
-
-            | true, name when name = HTTP3_CONNECTIONS_CURRENT_TOTAL ->
-
-                let value = data["Max"] :?> float
-                match gauges.TryGetValue HTTP3_CONNECTIONS_CURRENT_TOTAL with
-                | true, gauge -> gauge.Set value
-                | false, _    -> ()
-
-            | true, name when name = HTTP1_REQUESTS_QUEUE_DURATION ->
-
-                let value = data["Max"] :?> float
-                if not(Double.IsInfinity value) then
-                    match gauges.TryGetValue HTTP1_REQUESTS_QUEUE_DURATION with
-                    | true, gauge -> gauge.Set value
-                    | false, _    -> ()
-
-            | true, name when name = HTTP2_REQUESTS_QUEUE_DURATION ->
-
-                let value = data["Max"] :?> float
-                if not(Double.IsInfinity value) then
-                    match gauges.TryGetValue HTTP2_REQUESTS_QUEUE_DURATION with
-                    | true, gauge -> gauge.Set value
-                    | false, _    -> ()
-
-            | true, name when name = HTTP3_REQUESTS_QUEUE_DURATION ->
-
-                let value = data["Max"] :?> float
-                if not(Double.IsInfinity value) then
-                    match gauges.TryGetValue HTTP3_REQUESTS_QUEUE_DURATION with
-                    | true, gauge -> gauge.Set value
-                    | false, _    -> ()
-
+        if not (isNull eventData.Payload) && eventData.Payload.Count > 0 then
+            match eventData.Payload[0] with
+            | :? IDictionary<string,obj> as data ->
+                // the gauges are keyed by the counter names, so only the monitored counters are found
+                match data.TryGetValue "Name" with
+                | true, (:? string as name) ->
+                    match gauges.TryGetValue name with
+                    | true, gauge ->
+                        let value = data["Max"] :?> float
+                        // a queue duration is infinite when no request was queued in the interval
+                        if not (Double.IsInfinity value) then gauge.Set value
+                    | _ -> ()
+                | _ -> ()
             | _ -> ()
 
 type HttpVersion =
@@ -98,24 +58,16 @@ type HttpMetricsPlugin(monitorVersions: HttpVersion seq) =
         member this.PluginName = "HttpMetricsPlugin"
 
         member this.Init(ctx, infraConfig) =
-            if Seq.isEmpty monitorVersions then
-                _gauges[HTTP1_CONNECTIONS_CURRENT_TOTAL] <- Metric.createGauge(HTTP1_CONNECTIONS_CURRENT_TOTAL, "")
-                _gauges[HTTP1_REQUESTS_QUEUE_DURATION] <- Metric.createGauge(HTTP1_REQUESTS_QUEUE_DURATION, "ms")
-            else
-                monitorVersions
-                |> Seq.iter(function
-                    | HttpVersion.Version2 ->
-                        _gauges[HTTP2_CONNECTIONS_CURRENT_TOTAL] <- Metric.createGauge(HTTP2_CONNECTIONS_CURRENT_TOTAL, "")
-                        _gauges[HTTP2_REQUESTS_QUEUE_DURATION] <- Metric.createGauge(HTTP2_REQUESTS_QUEUE_DURATION, "ms")
+            let addGauges (connections: string) (queueDuration: string) =
+                _gauges[connections] <- Metric.createGauge(connections, "")
+                _gauges[queueDuration] <- Metric.createGauge(queueDuration, "ms")
 
-                    | HttpVersion.Version3 ->
-                        _gauges[HTTP3_CONNECTIONS_CURRENT_TOTAL] <- Metric.createGauge(HTTP3_CONNECTIONS_CURRENT_TOTAL, "")
-                        _gauges[HTTP3_REQUESTS_QUEUE_DURATION] <- Metric.createGauge(HTTP3_REQUESTS_QUEUE_DURATION, "ms")
-
-                    | _ ->
-                        _gauges[HTTP1_CONNECTIONS_CURRENT_TOTAL] <- Metric.createGauge(HTTP1_CONNECTIONS_CURRENT_TOTAL, "")
-                        _gauges[HTTP1_REQUESTS_QUEUE_DURATION] <- Metric.createGauge(HTTP1_REQUESTS_QUEUE_DURATION, "ms")
-                )
+            let versions = if Seq.isEmpty monitorVersions then Seq.singleton HttpVersion.Version1 else monitorVersions
+            for version in versions do
+                match version with
+                | HttpVersion.Version2 -> addGauges HTTP2_CONNECTIONS_CURRENT_TOTAL HTTP2_REQUESTS_QUEUE_DURATION
+                | HttpVersion.Version3 -> addGauges HTTP3_CONNECTIONS_CURRENT_TOTAL HTTP3_REQUESTS_QUEUE_DURATION
+                | _                    -> addGauges HTTP1_CONNECTIONS_CURRENT_TOTAL HTTP1_REQUESTS_QUEUE_DURATION
 
             _gauges |> Seq.iter(fun x -> ctx.RegisterMetric x.Value)
 

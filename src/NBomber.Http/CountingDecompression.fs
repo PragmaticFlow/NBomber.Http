@@ -10,46 +10,42 @@
 /// <para>Unlike .NET, only gzip and br are decoded: a "deflate" body is returned as it was received.</para>
 module internal NBomber.Http.CountingDecompression
 
-#if NET8_0_OR_GREATER
-
 open System
 open System.IO
-open System.IO.Compression
-open System.Net
-open System.Net.Http
 open System.Threading
 open System.Threading.Tasks
-open NBomber.Http.Constants
 
-[<Literal>]
-let private Gzip = "gzip"
-
-[<Literal>]
-let private Brotli = "br"
-
-[<Literal>]
-let private AcceptEncodingHeader = "Accept-Encoding"
-
-/// The methods this handler can decompress. Other flags (Deflate, or the extra flags of DecompressionMethods.All) are ignored.
-let supportedMethods = DecompressionMethods.GZip ||| DecompressionMethods.Brotli
-
-/// A base for the read-only streams below that wrap (and own) an inner stream. Everything except reading is not supported.
-/// All read overloads go to <see cref="ReadCore"/> and <see cref="ReadCoreAsync"/>, so the default Stream methods
-/// (ReadByte, CopyTo, CopyToAsync) also use them.
-[<AbstractClass>]
-type ReadOnlyStream(inner: Stream) =
+/// A read-only pass-through stream that owns the inner stream and counts the bytes read from it, in <see cref="BytesRead"/>.
+/// It is read by one reader at a time (the typed send, or the decompressor of one response), so the counter is a plain field.
+/// All read overloads go to the Span and Memory ones, so the default Stream methods (ReadByte, CopyTo, CopyToAsync) count too.
+[<AllowNullLiteral>]
+type CountingReadStream(inner: Stream) =
     inherit Stream()
 
-    abstract ReadCore: buffer: Span<byte> -> int
-    abstract ReadCoreAsync: buffer: Memory<byte> * ct: CancellationToken -> ValueTask<int>
+    let mutable bytesRead = 0L
 
-    override this.Read(buffer: byte[], offset, count) = this.ReadCore(Span<byte>(buffer, offset, count))
-    override this.Read(buffer: Span<byte>) = this.ReadCore buffer
+    member this.BytesRead = bytesRead
 
-    override this.ReadAsync(buffer: byte[], offset, count, ct) =
-        this.ReadCoreAsync(Memory<byte>(buffer, offset, count), ct).AsTask()
+    override this.Read(buffer: Span<byte>) =
+        let n = inner.Read buffer
+        bytesRead <- bytesRead + int64 n
+        n
 
-    override this.ReadAsync(buffer: Memory<byte>, ct) = this.ReadCoreAsync(buffer, ct)
+    override this.ReadAsync(buffer: Memory<byte>, ct) =
+        let read = inner.ReadAsync(buffer, ct)
+        if read.IsCompletedSuccessfully then
+            let n = read.Result
+            bytesRead <- bytesRead + int64 n
+            ValueTask<int>(n)
+        else
+            ValueTask<int>(task {
+                let! n = read
+                bytesRead <- bytesRead + int64 n
+                return n
+            })
+
+    override this.Read(buffer: byte[], offset, count) = this.Read(Span<byte>(buffer, offset, count))
+    override this.ReadAsync(buffer: byte[], offset, count, ct) = this.ReadAsync(Memory<byte>(buffer, offset, count), ct).AsTask()
 
     override this.Dispose(disposing) =
         if disposing then inner.Dispose()
@@ -68,54 +64,24 @@ type ReadOnlyStream(inner: Stream) =
     override this.SetLength(_) = raise (NotSupportedException())
     override this.Write(_: byte[], _: int, _: int) = raise (NotSupportedException())
 
-/// A read-only pass-through stream that counts the bytes read from the inner stream.
-type CountingReadStream(inner: Stream, add: int -> unit) =
-    inherit ReadOnlyStream(inner)
+#if NET8_0_OR_GREATER
 
-    override this.ReadCore(buffer: Span<byte>) =
-        let n = inner.Read buffer
-        add n
-        n
+open System.IO.Compression
+open System.Net
+open System.Net.Http
+open NBomber.Http.Constants
 
-    override this.ReadCoreAsync(buffer: Memory<byte>, ct) =
-        let read = inner.ReadAsync(buffer, ct)
-        if read.IsCompletedSuccessfully then
-            let n = read.Result
-            add n
-            ValueTask<int>(n)
-        else
-            ValueTask<int>(task {
-                let! n = read
-                add n
-                return n
-            })
+[<Literal>]
+let private Gzip = "gzip"
 
-/// A read-only pass-through stream that counts the bytes read, in <see cref="BytesRead"/>. It is used by one reader
-/// at a time (the typed send streams the response body through it), so the counter is a plain field.
-type ByteCountingReadStream(inner: Stream) =
-    inherit ReadOnlyStream(inner)
+[<Literal>]
+let private Brotli = "br"
 
-    let mutable bytesRead = 0L
+[<Literal>]
+let private AcceptEncodingHeader = "Accept-Encoding"
 
-    member this.BytesRead = bytesRead
-
-    override this.ReadCore(buffer: Span<byte>) =
-        let n = inner.Read buffer
-        bytesRead <- bytesRead + int64 n
-        n
-
-    override this.ReadCoreAsync(buffer: Memory<byte>, ct) =
-        let read = inner.ReadAsync(buffer, ct)
-        if read.IsCompletedSuccessfully then
-            let n = read.Result
-            bytesRead <- bytesRead + int64 n
-            ValueTask<int>(n)
-        else
-            ValueTask<int>(task {
-                let! n = read
-                bytesRead <- bytesRead + int64 n
-                return n
-            })
+/// The methods this handler can decompress. Other flags (Deflate, or the extra flags of DecompressionMethods.All) are ignored.
+let supportedMethods = DecompressionMethods.GZip ||| DecompressionMethods.Brotli
 
 /// A decompressed response body that counts the compressed bytes it reads. Its headers are made like .NET makes the
 /// headers of a decompressed body: Content-Length is removed, and the decoded (last) encoding is removed from Content-Encoding.
@@ -125,20 +91,19 @@ type ByteCountingReadStream(inner: Stream) =
 type CountingDecompressedContent private (original: HttpContent, encoding: string) =
     inherit HttpContent()
 
-    let mutable compressedBytesRead = 0L
-    let mutable consumed = false
-
-    let add (count: int) =
-        Interlocked.Add(&compressedBytesRead, int64 count) |> ignore
+    // the stream that reads the compressed body: null until the body is read
+    let mutable counting: CountingReadStream = null
 
     let isHeader (expected: string) (name: string) =
         String.Equals(name, expected, StringComparison.OrdinalIgnoreCase)
 
     let decode (compressed: Stream) : Stream =
-        let counting = new CountingReadStream(compressed, add)
+        counting <- new CountingReadStream(compressed)
         match encoding with
         | Gzip -> new GZipStream(counting, CompressionMode.Decompress)
         | _    -> new BrotliStream(counting, CompressionMode.Decompress)
+
+    let mutable consumed = false
 
     let markConsumed () =
         if consumed then
@@ -177,7 +142,7 @@ type CountingDecompressedContent private (original: HttpContent, encoding: strin
         content
 
     /// The number of compressed bytes read from the response so far.
-    member this.CompressedBytesRead = Interlocked.Read(&compressedBytesRead)
+    member this.CompressedBytesRead = if isNull counting then 0L else counting.BytesRead
 
     override this.TryComputeLength(length: byref<int64>) =
         length <- 0L

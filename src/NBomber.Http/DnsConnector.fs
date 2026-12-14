@@ -12,17 +12,15 @@ open System.Threading
 open System.Threading.Tasks
 
 /// <summary>
-/// Defines which IP address a new connection uses when the host name resolves to several addresses (for example, DNS round-robin).
+/// Defines which IP address a new connection uses when the host name resolves to several addresses.
+/// If the connection to the selected address fails, the client tries the next addresses.
 /// </summary>
 type DnsSelection =
-    /// Uses the built-in .NET behavior (no custom address selection).
-    /// Currently .NET always starts with the first resolved address and only falls back to the next address
-    /// if the connection fails. When the first address succeeds, every subsequent connection reuses it,
-    /// which negates the load-balancing benefit of round-robin DNS.
+    /// Uses the .NET behavior: all connections usually go to the first address, so the load is not spread over the addresses.
     | Default = 0
-    /// Starts with a random resolved address for each new connection.
+    /// Each new connection uses a random address.
     | Random = 1
-    /// Starts with the next resolved address (in sequence) for each new connection.
+    /// Each new connection uses the next address in turn.
     | RoundRobin = 2
 
 /// Opens TCP connections and selects the resolved IP address with a <see cref="DnsSelection"/> strategy.
